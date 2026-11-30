@@ -205,7 +205,13 @@ class EmbeddedSoftwareUpdateRoutine(Routine):
 
             self.update(EmbeddedSoftwareUpdateEvent.wait_update_done(300.0))
             self.update(EmbeddedSoftwareUpdateEvent.wait_update_done(300.0))
-            transfer.wait(lambda *x: self.update(EmbeddedSoftwareUpdateEvent.post_process(*x)), 300.0)
+            try:
+                transfer.wait(lambda *x: self.update(EmbeddedSoftwareUpdateEvent.post_process(*x)), 300.0)
+            except (SerialTransferError, TransmitException) as e:
+                # State polling broke (e.g. the device reboot dropped the 2442
+                # connection), report through the terminal event path instead
+                # of letting the exception escape the thread silently
+                self.update(EmbeddedSoftwareUpdateEvent.update_fail(f'{e}'))
         finally:
             close()
 
