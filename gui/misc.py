@@ -25,7 +25,7 @@ from ..network.discovery import ServiceDiscovery, DiscoveryEvent
 from ..network.utility import get_system_nic, get_default_network, get_network_ifc
 __all__ = ['SerialPortSelector', 'NetworkInterfaceSelector', 'ServicePortSelector', 'ServiceDiscoverySelector',
            'DateTimeEdit', 'TabBar', 'ExpandWidget', 'CustomTextEditor', 'CustomSpinBox', 'PageNumberBox',
-           'NavigationItem', 'NavigationBar', 'CustomEventFilterHandler',
+           'SpeedSelectWidget', 'NavigationItem', 'NavigationBar', 'CustomEventFilterHandler',
            'ThreadSafeLabel', 'HyperlinkLabel', 'Separator',
            'updateFilterMenu', 'qtTranslate', 'qtTranslateAuto', 'setSpinBoxSteppers']
 
@@ -1011,6 +1011,104 @@ class CustomSpinBox(QtWidgets.QSpinBox):
         fm = QtGui.QFontMetrics(self.font())
         width = fm.width(str(self.maximum()))
         return QtCore.QSize(width, height)
+
+
+class SpeedSelectWidget(QtWidgets.QWidget):
+    DefaultGearWidth = 110
+    dataChanged = Signal(object)
+
+    def __init__(self, options: Sequence[str], custom_index: int,
+                 minimum: float = 1.0, maximum: float = 100.0,
+                 default_pct: float = 50.0, step: float = 1.0,
+                 decimals: int = 0, parent: Optional[QtWidgets.QWidget] = None):
+        super(SpeedSelectWidget, self).__init__(parent)
+        self.__custom_index = custom_index
+        self.__default_pct = default_pct
+
+        self.ui_gear = QtWidgets.QComboBox(self)
+        self.ui_gear.addItems(options)
+        self.__gear_maximum_width = self.ui_gear.maximumWidth()
+        self.ui_gear.setMinimumWidth(self.DefaultGearWidth)
+        self.ui_gear.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+        self.ui_pct = setSpinBoxSteppers(QtWidgets.QDoubleSpinBox(self))
+        self.ui_pct.setRange(minimum, maximum)
+        self.ui_pct.setSingleStep(step)
+        self.ui_pct.setDecimals(decimals)
+        self.ui_pct.setSuffix(' %')
+        self.ui_pct.setMinimumWidth(85)
+        self.ui_pct.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.ui_pct.setValue(default_pct)
+
+        layout = QtWidgets.QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self.ui_gear)
+        layout.addWidget(self.ui_pct)
+        self.setLayout(layout)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+        self.ui_gear.currentIndexChanged.connect(self.slotGearChanged)
+        self.ui_pct.valueChanged.connect(self.slotPctChanged)
+        self.__updateCustomInput()
+
+    def getData(self) -> dict:
+        return {'gear': self.ui_gear.currentIndex(), 'pct': self.ui_pct.value()}
+
+    def setData(self, data: dict):
+        if not isinstance(data, dict):
+            return
+
+        gear = data.get('gear', 0)
+        pct = data.get('pct', self.__default_pct)
+        try:
+            gear = int(gear)
+        except (TypeError, ValueError):
+            gear = 0
+        try:
+            pct = float(pct)
+        except (TypeError, ValueError):
+            pct = self.__default_pct
+
+        if not 0 <= gear < self.ui_gear.count():
+            gear = 0
+        if not self.ui_pct.minimum() <= pct <= self.ui_pct.maximum():
+            pct = self.__default_pct
+
+        gear_signals_blocked = self.ui_gear.blockSignals(True)
+        pct_signals_blocked = self.ui_pct.blockSignals(True)
+        try:
+            self.ui_gear.setCurrentIndex(gear)
+            self.ui_pct.setValue(pct)
+        finally:
+            self.ui_gear.blockSignals(gear_signals_blocked)
+            self.ui_pct.blockSignals(pct_signals_blocked)
+        self.__updateCustomInput()
+
+    def slotGearChanged(self, _index: int):
+        self.__updateCustomInput()
+        self.dataChanged.emit(self.getData())
+
+    def slotPctChanged(self, _value: float):
+        self.dataChanged.emit(self.getData())
+
+    def __updateCustomInput(self):
+        custom = self.ui_gear.currentIndex() == self.__custom_index
+        if custom:
+            self.ui_gear.setFixedWidth(self.__getCustomGearWidth())
+        else:
+            self.ui_gear.setMinimumWidth(self.DefaultGearWidth)
+            self.ui_gear.setMaximumWidth(self.__gear_maximum_width)
+        self.ui_pct.setVisible(custom)
+
+    def __getCustomGearWidth(self) -> int:
+        option = QtWidgets.QStyleOptionComboBox()
+        self.ui_gear.initStyleOption(option)
+        metrics = self.ui_gear.fontMetrics()
+        content_size = QtCore.QSize(metrics.horizontalAdvance(self.ui_gear.currentText()), metrics.height())
+        return self.ui_gear.style().sizeFromContents(
+            QtWidgets.QStyle.CT_ComboBox, option, content_size, self.ui_gear
+        ).width()
 
 
 class PageNumberBox(CustomSpinBox):

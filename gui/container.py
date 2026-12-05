@@ -10,7 +10,7 @@ from PySide2.QtWidgets import QComboBox, QWidget, QDoubleSpinBox, QSpinBox, QLin
 from typing import Union, Optional, List, Any, Sequence, Callable
 
 from .binder import *
-from .misc import HyperlinkLabel, NetworkInterfaceSelector, CustomEventFilterHandler
+from .misc import HyperlinkLabel, NetworkInterfaceSelector, CustomEventFilterHandler, SpeedSelectWidget
 from ..core.datatype import str2number, str2float, DynamicObject
 from ..dashboard.status import DashboardStatusIcon
 
@@ -248,7 +248,12 @@ class ComponentManager(QObject):
         from ..dashboard.input import VirtualNumberInput
 
         for component in self.getAll():
-            if isinstance(component, QSpinBox):
+            # SpeedSelectWidget emits changes as a whole; ignore its child editors.
+            if isinstance(component.parent(), SpeedSelectWidget):
+                continue
+            if isinstance(component, SpeedSelectWidget):
+                component.dataChanged.connect(self.slotDataChanged)
+            elif isinstance(component, QSpinBox):
                 component.valueChanged.connect(self.slotDataChanged)
             if isinstance(component, QDoubleSpinBox):
                 component.valueChanged.connect(self.slotDataChanged)
@@ -294,7 +299,9 @@ class ComponentManager(QObject):
     def getComponentData(component: QWidget) -> Any:
         from ..dashboard.monitor import NumberMonitor
 
-        if isinstance(component, QSpinBox):
+        if isinstance(component, SpeedSelectWidget):
+            return component.getData()
+        elif isinstance(component, QSpinBox):
             return component.value()
         elif isinstance(component, QDoubleSpinBox):
             return component.value()
@@ -338,7 +345,9 @@ class ComponentManager(QObject):
         from ..dashboard.input import VirtualNumberInput
         from ..dashboard.monitor import NumberMonitor
 
-        if isinstance(component, QSpinBox):
+        if isinstance(component, SpeedSelectWidget):
+            component.setData(data)
+        elif isinstance(component, QSpinBox):
             component.setValue(str2number(data))
         elif isinstance(component, QDoubleSpinBox):
             component.setValue(str2float(data))
@@ -381,7 +390,9 @@ class ComponentManager(QObject):
 
     @staticmethod
     def connectComponentSignalAndSlot(component: QWidget, slot: Callable[[Any], None]):
-        if isinstance(component, QSpinBox):
+        if isinstance(component, SpeedSelectWidget):
+            component.dataChanged.connect(slot)
+        elif isinstance(component, QSpinBox):
             component.valueChanged.connect(slot)
         if isinstance(component, QDoubleSpinBox):
             component.valueChanged.connect(slot)

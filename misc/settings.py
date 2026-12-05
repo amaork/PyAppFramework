@@ -19,7 +19,7 @@ __all__ = ['JsonSettings', 'JsonSettingsDecodeError', 'SystemTrayIconSettings', 
            'UiFileInput', 'UiFolderInput', 'UiPushButtonInput',
            'UiTextInput', 'UiTimeInput', 'UiAddressInput', 'UiHexByteInput',
            'UiSerialInput', 'UiAddressSelectInput', 'UiNetworkSelectInput', 'UiInterfaceSelectInput',
-           'UiSelectInput', 'UiCheckBoxInput', 'UiIntegerInput', 'UiDoubleInput',
+           'UiSelectInput', 'UiSpeedSelectInput', 'UiCheckBoxInput', 'UiIntegerInput', 'UiDoubleInput',
            'Font', 'Time', 'Color', 'Unit', 'IndexColor', 'color_property',
            'Layout', 'LayoutSpace', 'LayoutMargins']
 
@@ -218,6 +218,7 @@ class UiInputSetting(DynamicObject):
         "BUTTON": (object, object),
         "SELECT": ((str, int), (list, tuple)),
         "SBS_SELECT": ((str, int), (list, tuple)),
+        "SPEED_SELECT": (dict, dict),
     }
     INPUT_TYPES = [k for k, _ in _attributes.items()]
     _properties = {'name', 'data', 'type', 'check', 'default', 'readonly', 'label_left'}
@@ -320,6 +321,9 @@ class UiInputSetting(DynamicObject):
 
     def is_sbs_select_type(self) -> bool:
         return self.type == "SBS_SELECT"
+
+    def is_speed_select_type(self) -> bool:
+        return self.type == "SPEED_SELECT"
 
     @staticmethod
     def getDemoSettings(d2: bool = False) -> DynamicObject:
@@ -605,6 +609,43 @@ class UiSelectInput(UiInputSetting):
                  default: Union[int, str], readonly: bool = False, sbs: bool = False):
         super(UiSelectInput, self).__init__(name=name, data=default, default=default,
                                             check=options, readonly=readonly, type="SBS_SELECT" if sbs else "SELECT")
+
+
+class UiSpeedSelectInput(UiInputSetting):
+    def __init__(self, name: str, options: Sequence[str], custom_index: int,
+                 default_gear: int = 0, default_pct: float = 50.0,
+                 minimum: float = 1.0, maximum: float = 100.0,
+                 step: float = 1.0, decimals: int = 0, readonly: bool = False):
+        if not isinstance(options, (list, tuple)) or not options:
+            raise ValueError("options must be a non-empty list or tuple")
+        if not all(isinstance(option, str) for option in options):
+            raise TypeError("options must contain only strings")
+        if not 0 <= custom_index < len(options):
+            raise ValueError("custom_index is out of range")
+        if not 0 <= default_gear < len(options):
+            raise ValueError("default_gear is out of range")
+        if minimum > maximum:
+            raise ValueError("minimum must not be greater than maximum")
+        if step <= 0:
+            raise ValueError("step must be greater than zero")
+        if not minimum <= default_pct <= maximum:
+            raise ValueError("default_pct is out of range")
+        if decimals < 0:
+            raise ValueError("decimals must not be negative")
+
+        default = {'gear': default_gear, 'pct': float(default_pct)}
+        check = {
+            'options': options,
+            'custom_index': custom_index,
+            'minimum': minimum,
+            'maximum': maximum,
+            'step': step,
+            'decimals': decimals,
+        }
+        super(UiSpeedSelectInput, self).__init__(
+            name=name, data=default.copy(), default=default,
+            check=check, readonly=readonly, type="SPEED_SELECT"
+        )
 
 
 class UiSerialInput(UiInputSetting):

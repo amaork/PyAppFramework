@@ -53,12 +53,13 @@ from ..dashboard.input import VirtualNumberInput
 from ..gui.msgbox import showQuestionBox
 from ..misc.windpi import get_program_scale_factor
 from ..misc.debug import LoggerWrap, get_debug_timestamp
-from .misc import SerialPortSelector, NetworkInterfaceSelector, setSpinBoxSteppers
+from .misc import SerialPortSelector, NetworkInterfaceSelector, SpeedSelectWidget, setSpinBoxSteppers
 from .font import make_pixel_font
 from ..core.datatype import str2number, str2float, DynamicObject, DynamicObjectDecodeError
 from ..protocol.transmit import TCPSocketTransmit, TCPClientTransmit, TransmitException, TransmitWarning
 from ..misc.settings import UiInputSetting, UiLogMessage, UiLayout, UiFontInput, UiColorInput, \
-    UiDoubleInput, UiIntegerInput, UiTextInput, UiFileInput, SystemTrayIconSettings, WindowsPositionSettings
+    UiDoubleInput, UiIntegerInput, UiSpeedSelectInput, UiTextInput, UiFileInput, \
+    SystemTrayIconSettings, WindowsPositionSettings
 
 
 __all__ = ['BasicWidget', 'BasicWindow', 'BasicGroupBox', 'PaintWidget',
@@ -2683,7 +2684,10 @@ class JsonSettingWidget(BasicJsonSettingWidget):
                             layout.addWidget(widget, row, column)
                             column += 1
                         else:
-                            widget.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding))
+                            if isinstance(widget, SpeedSelectWidget):
+                                widget.setSizePolicy(QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding))
+                            else:
+                                widget.setSizePolicy(QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding))
                             layout.addWidget(widget, row, column)
                             column += 1
                             layout.addWidget(QLabel(self.tr(ui_input.get_name())), row, column)
@@ -2991,6 +2995,20 @@ class JsonSettingWidget(BasicJsonSettingWidget):
                     widget.setCurrentIndex(setting.get_data())
                 else:
                     widget.setCurrentIndex(0)
+            elif setting.is_speed_select_type():
+                check = setting.get_check()
+                data = setting.get_data()
+                widget = SpeedSelectWidget(
+                    options=check['options'],
+                    custom_index=check['custom_index'],
+                    minimum=check['minimum'],
+                    maximum=check['maximum'],
+                    default_pct=setting.get_default().get('pct', 50.0),
+                    step=check['step'],
+                    decimals=check['decimals'],
+                    parent=parent
+                )
+                widget.setData(data)
             elif setting.is_button_type():
                 widget = QPushButton(setting.get_name())
             elif setting.is_sbs_select_type():
