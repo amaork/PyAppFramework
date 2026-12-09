@@ -206,7 +206,9 @@ class EmbeddedSoftwareUpdateRoutine(Routine):
             self.update(EmbeddedSoftwareUpdateEvent.wait_update_done(300.0))
             self.update(EmbeddedSoftwareUpdateEvent.wait_update_done(300.0))
             try:
-                transfer.wait(lambda *x: self.update(EmbeddedSoftwareUpdateEvent.post_process(*x)), 300.0)
+                state = transfer.wait(lambda *x: self.update(EmbeddedSoftwareUpdateEvent.post_process(*x)), 300.0)
+                if state is None:
+                    self.update(EmbeddedSoftwareUpdateEvent.update_fail('Wait device update result timeout'))
             except (SerialTransferError, TransmitException) as e:
                 # State polling broke (e.g. the device reboot dropped the 2442
                 # connection), report through the terminal event path instead

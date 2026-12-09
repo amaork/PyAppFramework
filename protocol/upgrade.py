@@ -540,10 +540,13 @@ class EmbeddedSoftwareUpdatePktDesc(DynamicObject):
         if b''.join(magic_) != magic and b''.join(magic_) != cls.AnyMagic:
             raise EmbeddedSoftwareUpdatePktFormatError('无法识别的文件格式')
 
-        return EmbeddedSoftwareUpdatePktDesc(
-            version=f'{app_ver:.02f}', date=date, app=app_idx, size=size,
-            md5=md5.decode(), exe_file=exe_file.split(b'\x00')[0].decode()
-        )
+        try:
+            return EmbeddedSoftwareUpdatePktDesc(
+                version=f'{app_ver:.02f}', date=date, app=app_idx, size=size,
+                md5=md5.decode(), exe_file=exe_file.split(b'\x00')[0].decode()
+            )
+        except UnicodeDecodeError as e:
+            raise EmbeddedSoftwareUpdatePktFormatError(f'解析错误：{e}')
 
     @classmethod
     def from_file(cls, filename: str, magic: bytes):

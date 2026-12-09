@@ -270,7 +270,8 @@ class SoftwareUpdateCallback(QtGuiCallback):
                 system_open_file(path)
                 self.showMessage(
                     MB_TYPE_WARN,
-                    self.tr("Launch software upgrade install package failed") + ", " + self.tr("please manual install!"),
+                    self.tr("Launch software upgrade install package failed") + ", "
+                    + self.tr("please manual install!"),
                     self.tr('Software update')
                 )
         except Exception as error:
@@ -385,7 +386,7 @@ class EmbeddedSoftwareUpdateCallback(QtGuiCallback):
             self.success_msg = self.tr('Software update success, application already reboot')
 
     def start(self):
-        self.initProgressBar(self.tr('Software updating, please wait......'), 0, 100, self.tr("Software update"), True)
+        self.initProgressBar(self.tr('Software updating, please wait......'), 0, 100, self.tr("Software update"), False)
 
     def final(self, *_args, **_kwargs):
         super(EmbeddedSoftwareUpdateCallback, self).final(*_args, **_kwargs)
