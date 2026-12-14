@@ -4,6 +4,7 @@ import time
 import glob
 import ctypes
 import typing
+import logging
 import serial
 import platform
 import collections
@@ -17,15 +18,52 @@ from .crc16 import crc16
 from ..core.datatype import BasicTypeLE, ip4_check
 
 
-__all__ = ['SerialPort',
+__all__ = ['SerialPort', 'LoggingSerialPort',
            'ReadAckMsg', 'ReadReqMsg',
            'SerialPortProtocolSimulate',
            'SerialTransferProtocol', 'SerialTransferError', 'SerialTransferProtocolReadSimulate']
 
 PrintMsgCallback = Callable[[str], None]
+SerialPortLogCallback = Callable[[str, int], None]
 SerialSendCallback = Callable[[bytes], int]
 SerialRecvCallback = Callable[[int], bytes]
 SimulatorRequestHandle = Callable[[Any], bytes]
+
+
+def _format_frame(data: bytes) -> str:
+    return ' '.join(f'{value:02X}' for value in data)
+
+
+class LoggingSerialPort:
+    """Log raw reads and writes of a pyserial-compatible port."""
+
+    def __init__(self, serial_port: Any, log_callback: SerialPortLogCallback):
+        self._serial_port = serial_port
+        self._log_callback = log_callback
+
+    def __getattr__(self, name: str):
+        return getattr(self._serial_port, name)
+
+    def write(self, data: bytes) -> int:
+        self._log_callback(f'TX {_format_frame(data)}', logging.DEBUG)
+        try:
+            return self._serial_port.write(data)
+        except Exception as e:
+            self._log_callback(f'TX failed: {e}', logging.ERROR)
+            raise
+
+    def read(self, size: int) -> bytes:
+        try:
+            data = self._serial_port.read(size)
+        except Exception as e:
+            self._log_callback(f'RX failed: {e}', logging.ERROR)
+            raise
+
+        if data:
+            self._log_callback(f'RX {_format_frame(data)}', logging.DEBUG)
+        else:
+            self._log_callback('RX <empty>', logging.WARN)
+        return data
 
 
 class ErrorCode(object):
