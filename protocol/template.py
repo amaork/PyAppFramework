@@ -24,9 +24,9 @@ CommunicationSection = collections.namedtuple('CommunicationSection', 'request r
 class CommunicationEvent(CustomEvent):
     Type = collections.namedtuple(
         'Type', 'Timeout Restore Warning Exception Logging '
-                'Connected Disconnected SectionStart SectionEnd Customize StateChanged AckError'
+                'Connected Disconnected SectionStart SectionEnd Customize StateChanged AckError CommunicationLost'
     )(*('timeout', 'restore', 'warning', 'exception', 'logging',
-        'connect', 'disconnected', 'ss', 'se', 'customize', 'state_changed', 'ack_error'))
+        'connect', 'disconnected', 'ss', 'se', 'customize', 'state_changed', 'ack_error', 'communication_lost'))
 
     type = enum_property('type', Type)
 
@@ -121,18 +121,116 @@ class CommunicationEventHandle(abc.ABC):
 
 
 class CommunicationObject(abc.ABC):
+    State = collections.namedtuple('State', 'Queued Active Completed Cancelled')(*range(4))
+
     def __init__(self, msg: typing.Any):
         self.raw = msg
         self._cond = ThreadConditionWrap()
+        self._state_cond = threading.Condition()
+        self._state = self.State.Queued
+        self._sent = threading.Event()
+        self._sent_at = None
+        self._queue_deadline = None
+        self._request_deadline = None
+        self._request_timeout = None
 
     def is_periodic(self) -> bool:
         return False
 
     def set_response(self, response):
-        self._cond.finished(response)
+        with self._state_cond:
+            if self._state in (self.State.Completed, self.State.Cancelled):
+                return
+            self._cond.finished(response)
+            self._state = self.State.Completed
+            self._sent.set()
 
-    def wait_response(self, timeout: float):
-        return self._cond.wait(timeout)
+    def fail(self):
+        """Finish without a response after the controller exhausts its attempts"""
+        with self._state_cond:
+            if self._state in (self.State.Completed, self.State.Cancelled):
+                return
+            self._cond.finished(None)
+            self._state = self.State.Completed
+            self._sent.set()
+
+    def configure_timeout(self, timeout: float, queue_timeout: typing.Optional[float] = None,
+                          request_timeout: typing.Optional[float] = None):
+        """Configure an overall legacy timeout or separate queue/request timeouts"""
+        with self._state_cond:
+            now = time.perf_counter()
+            self._request_timeout = request_timeout
+            self._queue_deadline = now + (timeout if queue_timeout is None else queue_timeout)
+            if request_timeout is None:
+                self._request_deadline = self._queue_deadline
+            else:
+                self._request_deadline = None if self._sent_at is None else self._sent_at + request_timeout
+
+    def mark_sent(self) -> bool:
+        """Mark the first real send; retries never restart the request deadline"""
+        with self._state_cond:
+            if self._state in (self.State.Completed, self.State.Cancelled):
+                return False
+            now = time.perf_counter()
+            if self._sent_at is None:
+                self._sent_at = now
+                if self._request_timeout is not None:
+                    self._request_deadline = now + self._request_timeout
+            self._state = self.State.Active
+            self._sent.set()
+            return True
+
+    def cancel(self):
+        """Caller gave up waiting, the controller should not send/retry this request anymore"""
+        with self._state_cond:
+            if self._state in (self.State.Completed, self.State.Cancelled):
+                return
+            self._cond.finished(None)
+            self._state = self.State.Cancelled
+            self._sent.set()
+
+    def is_cancelled(self) -> bool:
+        with self._state_cond:
+            return self._state == self.State.Cancelled
+
+    def is_completed(self) -> bool:
+        with self._state_cond:
+            return self._state == self.State.Completed
+
+    def remaining_time(self) -> typing.Optional[float]:
+        with self._state_cond:
+            if self._state in (self.State.Completed, self.State.Cancelled):
+                return 0.0
+            deadline = self._request_deadline if self._state == self.State.Active else self._queue_deadline
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.perf_counter())
+
+    def wait_response(self, timeout: typing.Optional[float] = None,
+                      queue_timeout: typing.Optional[float] = None,
+                      request_timeout: typing.Optional[float] = None):
+        if timeout is not None:
+            self.configure_timeout(timeout, queue_timeout, request_timeout)
+
+        if self.is_completed():
+            return self._cond.wait(0.0)
+        if self.is_cancelled():
+            return None
+
+        queue_remain = self.remaining_time()
+        if not self._sent.wait(queue_remain):
+            self.cancel()
+            return None
+
+        if self.is_cancelled():
+            return None
+        if self.is_completed():
+            return self._cond.wait(0.0)
+
+        response = self._cond.wait(self.remaining_time())
+        if response is None and not self.is_completed():
+            self.cancel()
+        return response
 
     @abc.abstractmethod
     def to_bytes(self) -> bytes:
@@ -191,6 +289,8 @@ class CommunicationController(abc.ABC):
         self._timeout_cnt = ThreadSafeInteger(0)
         self._section_seq = ThreadSafeInteger(0)
         self._latest_section = CommunicationSection(None, None)
+        self._active_request = None
+        self._disconnect_task_id = None
 
         self._cur_state = ThreadLockAndDataWrap(None)
         self._prev_state = ThreadLockAndDataWrap(None)
@@ -261,19 +361,50 @@ class CommunicationController(abc.ABC):
             self._tasklet.resume_task(self._fetch_state_tid.id)
 
     def disconnect(self, send_event: bool = False):
+        self._exit.set()
         self.pause_fetch_state(True)
-
-        while self._queue.qsize():
-            self._queue.get()
+        self._cancel_pending_requests()
 
         self._cur_state.assign(None)
         self._prev_state.assign(None)
-        self._tasklet.add_task(Task(self.task_disconnect, args=(send_event,), timeout=self._fetch_state_period))
+
+        # One pending disconnect is enough, a second task would tear down a
+        # connection re-established in the meantime
+        if self._disconnect_task_id is not None:
+            return
+
+        tid = self._tasklet.add_task(Task(self.task_disconnect, args=(send_event,), timeout=self._fetch_state_period))
+        self._disconnect_task_id = tid.id
+
+    def _cancel_pending_requests(self):
+        active = self._active_request
+        if active is not None:
+            active.cancel()
+
+        while True:
+            try:
+                _, request = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(request, CommunicationObject):
+                request.cancel()
+
+        # Catch a request dequeued while the queue was being drained
+        active = self._active_request
+        if active is not None:
+            active.cancel()
 
     def reset_section(self, sid: int = 0):
         self._section_seq.assign(sid)
 
     def connect(self, address: Transmit.Address, timeout: float, enable_sim: bool = False) -> bool:
+        # A disconnect is completed asynchronously: finish it before connecting again,
+        # otherwise the pending task would tear down the new connection later
+        if self._disconnect_task_id is not None:
+            self._tasklet.del_task(self._disconnect_task_id)
+            self._disconnect_task_id = None
+            self.task_disconnect(False)
+
         try:
             self._enable_sim = enable_sim
             self._transmit.connect(address, timeout)
@@ -319,7 +450,9 @@ class CommunicationController(abc.ABC):
         self._fetch_state(task)
 
     def task_disconnect(self, send_event: bool):
+        self._disconnect_task_id = None
         self._exit.set()
+        self._cancel_pending_requests()
         self._transmit.disconnect()
         self._disconnect_callback()
 
@@ -344,13 +477,24 @@ class CommunicationController(abc.ABC):
         """Send request do not wait response"""
         return self.send_request_wrap(self._request_cls(request), pr)
 
-    def send_sync_request(self, request: typing.Any, timeout: float = 0.0, pr: typing.Optional[int] = None):
-        """Send request and wait response"""
+    def send_sync_request(self, request: typing.Any, timeout: float = 0.0, pr: typing.Optional[int] = None,
+                          *, queue_timeout: typing.Optional[float] = None,
+                          request_timeout: typing.Optional[float] = None):
+        """Send request and wait response.
+
+        By default ``timeout`` remains the overall timeout used by old callers.
+        Passing ``request_timeout`` enables separate queue and request deadlines.
+        """
+        if queue_timeout is not None and request_timeout is None:
+            raise ValueError('request_timeout is required when queue_timeout is specified')
+
+        timeout = timeout or self.timeout
         wrap = self._request_cls(request)
-        return wrap.wait_response(timeout or self.timeout) if self.send_request_wrap(wrap, pr) else None
+        wrap.configure_timeout(timeout, queue_timeout, request_timeout)
+        return wrap.wait_response() if self.send_request_wrap(wrap, pr) else None
 
     def send_request_wrap(self, request: CommunicationObject, priority: typing.Optional[int] = None) -> bool:
-        if not self._transmit.connected:
+        if not self._transmit.connected or self._exit.is_set():
             return False
 
         if not isinstance(request, CommunicationObject):
@@ -415,6 +559,154 @@ class CommunicationController(abc.ABC):
             self.log_msg_by_request(request, '>>>\r\n')
             self._section_seq.increase()
 
+    def _request_can_continue(self, request: CommunicationObject) -> bool:
+        if self._exit or request.is_cancelled() or request.is_completed():
+            return False
+        remaining = request.remaining_time()
+        if remaining is not None and remaining <= 0.0:
+            request.cancel()
+            return False
+        return True
+
+    def _receive_response(self, request: CommunicationObject) -> bytes:
+        remaining = request.remaining_time()
+        if remaining is None:
+            return self._transmit.rx(self._response_max_length)
+        if remaining <= 0.0:
+            request.cancel()
+            raise TransmitWarning('Receive data timeout!')
+        return self._transmit.rx(self._response_max_length, timeout=min(self.timeout, remaining))
+
+    # noinspection PyMethodMayBeStatic
+    def _retry_wait(self, request: CommunicationObject, retry: int):
+        delay = retry * 0.3
+        remaining = request.remaining_time()
+        if remaining is not None:
+            delay = min(delay, remaining)
+        if delay > 0.0:
+            time.sleep(delay)
+
+    def _flush_request(self, request: CommunicationObject):
+        remaining = request.remaining_time()
+        if remaining is not None and remaining <= 0.0:
+            request.cancel()
+            return
+        self._transmit.flush_with_timeout(remaining)
+
+    def _handle_request(self, request: CommunicationObject):
+        if not self._request_can_continue(request):
+            # Complete it so the caller is not blocked until its own deadline
+            request.fail()
+            return
+
+        if self._enable_sim and self._simulate_handle(request):
+            request.mark_sent()
+            request.set_response(None)
+            return
+
+        retry = 0
+        max_retry_times = 1 if request.is_periodic() else self._retry_times
+        with self.section(request):
+            while retry < max_retry_times and self._request_can_continue(request):
+                try:
+                    # Send request
+                    start_time = time.perf_counter()
+                    self._transmit.tx(request.to_bytes())
+                    if not request.mark_sent():
+                        break
+
+                    self.log_msg_by_request(request, f'TX {"=" * 16}>: {request}')
+
+                    # Receive response, bounded by both I/O and request deadlines
+                    data = self._receive_response(request)
+                    cost_time = time.perf_counter() - start_time
+
+                    # Decode and check response
+                    try:
+                        response = self._response_cls.from_bytes(request, data)
+                    except CommunicationObjectDecodeError as e:
+                        retry += 1
+                        raw = ' '.join([f'{x:02X}' for x in data])
+                        self.error_msg(f'Decode {request} response error: {e}, (Raw: {raw})')
+                        self._latest_section = CommunicationSection(request, e)
+                        if retry < max_retry_times and self._request_can_continue(request):
+                            self._flush_request(request)
+                            continue
+                        break
+
+                    self.log_msg_by_request(request, f'RX <{"=" * 16}: {response}')
+                    if not self._section_check(request, response, cost_time):
+                        retry += 1
+                        self.error_msg(f'Section check failed: {request!r} {response!r}')
+                        self._latest_section = CommunicationSection(request, response)
+                        if retry < max_retry_times and self._request_can_continue(request):
+                            self._flush_request(request)
+                            continue
+
+                        self.send_event(self._event_cls(
+                            type_=CommunicationEvent.Type.Warning, data=f'Invalid response: {response}'
+                        ))
+                        break
+
+                    # Communication restored
+                    self._timeout.clear()
+                    self._timeout_cnt.reset()
+                    if self._timeout.is_falling_edge():
+                        self.send_event(self._event_cls(type_=CommunicationEvent.Type.Restore))
+
+                    self._response_handle(request, response)
+                    # Complete the request even when the handler only emits events
+                    # (get_temp/get_version/settings write); no-op if already completed
+                    request.set_response(None)
+                    self._latest_section = CommunicationSection(request, response)
+                    break
+                except TransmitWarning as e:
+                    retry += 1
+                    is_timeout = e.is_timeout()
+                    is_periodic = request.is_periodic()
+
+                    # Count once per request on the first failed attempt: the
+                    # caller may give up (cancel) before the retry budget is
+                    # exhausted. Periodic polling is counted too, so an idle
+                    # link loss is reported as well.
+                    if is_timeout and retry == 1:
+                        self._timeout.set()
+                        if self._timeout_cnt.increase() == 3:
+                            msg = 'The number of timeouts exceeds the upper limit'
+                            self.error_msg(msg)
+                            self.send_event(self._event_cls(
+                                type_=CommunicationEvent.Type.CommunicationLost, data=msg
+                            ))
+
+                    self.error_msg(f'[{self.__class__.__name__}] Communication warning: {e}({request})')
+
+                    if retry < max_retry_times and self._request_can_continue(request):
+                        self.warn_msg(f'[{self.__class__.__name__}] retry[{retry}]: {e}({request})')
+                        self._flush_request(request)
+                        self._retry_wait(request, retry)
+                        continue
+
+                    # Retries only go to the log: report to the upper computer once,
+                    # and do not report requests nobody is waiting for anymore
+                    if request.is_cancelled() or is_periodic:
+                        break
+
+                    type_ = CommunicationEvent.Type.Timeout if is_timeout else CommunicationEvent.Type.Warning
+                    if is_timeout:
+                        self._latest_section = CommunicationSection(request, e)
+
+                    self.send_event(self._event_cls(type_=type_, data=f'{e}'))
+                    break
+                except self._catch_exception as e:
+                    self.disconnect(send_event=True)
+                    self.error_msg(f'[{self.__class__.__name__}] Communication exception: {e}({request})')
+                    self._latest_section = CommunicationSection(request, e)
+                    self.send_event(self._event_cls.exception(f'Communication exception：{e}'))
+                    break
+
+        if not request.is_cancelled():
+            request.fail()
+
     def thread_comm_with_device(self):
         while not self._exit:
             try:
@@ -427,80 +719,11 @@ class CommunicationController(abc.ABC):
             if not isinstance(request, CommunicationObject):
                 continue
 
-            if self._enable_sim and self._simulate_handle(request):
-                continue
+            self._active_request = request
+            try:
+                self._handle_request(request)
+            finally:
+                self._active_request = None
 
-            retry = 0
-            max_retry_times = 1 if request.is_periodic() else self._retry_times
-            with self.section(request):
-                while retry < max_retry_times and not self._exit:
-                    try:
-                        # Send request
-                        start_time = time.perf_counter()
-                        self._transmit.tx(request.to_bytes())
-
-                        self.log_msg_by_request(request, f'TX {"=" * 16}>: {request}')
-
-                        # Receive response
-                        data = self._transmit.rx(self._response_max_length)
-                        cost_time = time.perf_counter() - start_time
-
-                        # Decode and check response
-                        try:
-                            response = self._response_cls.from_bytes(request, data)
-                        except CommunicationObjectDecodeError as e:
-                            raw = ' '.join([f'{x:02X}' for x in data])
-                            self.error_msg(f'Decode {request} response error: {e}, (Raw: {raw})')
-                            self._transmit.flush()
-                            continue
-                        else:
-                            self.log_msg_by_request(request, f'RX <{"=" * 16}: {response}')
-
-                            if not self._section_check(request, response, cost_time):
-                                self.error_msg(f'Section check failed: {request!r} {response!r}')
-                                self._transmit.flush()
-                                self._transmit.flush()
-                                continue
-
-                        # Communication restored
-                        self._timeout.clear()
-                        self._timeout_cnt.reset()
-                        if self._timeout.is_falling_edge():
-                            self.send_event(self._event_cls(type_=CommunicationEvent.Type.Restore))
-
-                        self._response_handle(request, response)
-                        self._latest_section = CommunicationSection(request, response)
-                        break
-                    except TransmitWarning as e:
-                        type_ = CommunicationEvent.Type.Warning
-
-                        if e.is_timeout():
-                            retry += 1
-                            if retry < max_retry_times or request.is_periodic():
-                                self.warn_msg(f'[{self.__class__.__name__}] retry[{retry}]: {e}({request})')
-                                time.sleep(retry * 0.3)
-                                self._transmit.flush()
-                                continue
-                            else:
-                                self._timeout.set()
-                                self._timeout_cnt.increase()
-                                type_ = CommunicationEvent.Type.Timeout
-                                self._latest_section = CommunicationSection(request, e)
-
-                        self.send_event(self._event_cls(type_=type_, data=f'{e}'))
-                        self.error_msg(f'[{self.__class__.__name__}] Communication warning: {e}({request})')
-                        self._transmit.flush()
-
-                        if self._timeout_cnt.great(3, equal=True):
-                            msg = 'The number of timeouts exceeds the upper limit'
-                            self.error_msg(msg)
-                            self.send_event(self._event_cls.disconnected(msg))
-                            break
-                    except self._catch_exception as e:
-                        self.disconnect(send_event=True)
-                        self.error_msg(f'[{self.__class__.__name__}] Communication exception: {e}({request})')
-                        self._latest_section = CommunicationSection(request, e)
-                        self.send_event(self._event_cls.exception(f'Communication exception：{e}'))
-                        break
-
+        self._cancel_pending_requests()
         print(f'[{self.__class__.__name__}]: thread_comm_with_device exit({self._exit.is_set()})!!!')

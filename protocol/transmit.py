@@ -72,6 +72,10 @@ class Transmit(abc.ABC):
     def flush(self):
         pass
 
+    def flush_with_timeout(self, timeout: Optional[float] = None):
+        """Flush with an optional budget; legacy transports keep their original flush behavior"""
+        self.flush()
+
     @abc.abstractmethod
     def disconnect(self):
         pass
@@ -269,16 +273,28 @@ class TCPSocketTransmit(Transmit):
         except (socket.error, IndexError, struct.error, MemoryError, ConnectionError) as err:
             raise TransmitException(err)
 
-    def flush(self):
-        s = time.time()
-        while time.time() - s < self.timeout:
-            try:
-                self._socket.recv(1500)
-            except socket.timeout:
-                continue
-            except socket.error as e:
-                print(f'{e}')
-                break
+    def flush(self, timeout: Optional[float] = None):
+        budget = self.timeout if timeout is None else timeout
+        deadline = time.perf_counter() + (budget if budget else self.DEFAULT_TIMEOUT)
+        try:
+            while True:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    break
+                self._socket.settimeout(remaining)
+                try:
+                    if not self._socket.recv(1500):
+                        break
+                except socket.timeout:
+                    continue
+                except socket.error as e:
+                    print(f'{e}')
+                    break
+        finally:
+            self._socket.settimeout(self.timeout)
+
+    def flush_with_timeout(self, timeout: Optional[float] = None):
+        self.flush(timeout)
 
     def disconnect(self):
         if callable(self._disconnect_callback):
@@ -309,6 +325,9 @@ class TCPClientTransmit(Transmit):
 
     def flush(self):
         self._socket.flush()
+
+    def flush_with_timeout(self, timeout: Optional[float] = None):
+        self._socket.flush(timeout)
 
     def tx(self, data: bytes) -> bool:
         return self._socket.tx(data)
@@ -405,6 +424,9 @@ class TCPServerTransmit(Transmit):
 
     def flush(self):
         self._socket.flush()
+
+    def flush_with_timeout(self, timeout: Optional[float] = None):
+        self._socket.flush(timeout)
 
     def tx(self, data: bytes) -> bool:
         return self._socket.tx(data)
