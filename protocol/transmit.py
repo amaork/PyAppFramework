@@ -136,16 +136,20 @@ class UARTTransmit(Transmit):
 
     def rx(self, size: int, timeout: float = None) -> bytes:
         try:
+            # Pin the port of this call: a reconnect may swap self.__serial while
+            # we are blocked, reading the header and the payload from two different
+            # connections would corrupt both of them
+            serial_port = self.__serial
             # Receive length first, without ending check
             if self.__length_fmt:
-                header = self.__serial.read(struct.calcsize(self.__length_fmt), timeout)
+                header = serial_port.read(struct.calcsize(self.__length_fmt), timeout)
                 if not header:
                     raise TransmitWarning('Read length error')
 
                 # Get length from header
                 size = struct.unpack(self.__length_fmt, header)[0]
 
-            data = self.__serial.read(size, timeout)
+            data = serial_port.read(size, timeout)
             self.print_msg(('rx: {0:03d} {1}'.format(len(data), self.hex_convert(data))))
 
             # Check received data length
@@ -244,10 +248,11 @@ class TCPSocketTransmit(Transmit):
 
     def rx(self, size: int, timeout: float = 0.0) -> bytes:
         timeout = timeout or self.timeout
-        if timeout:
-            self._socket.settimeout(timeout)
 
         try:
+            if timeout:
+                self._socket.settimeout(timeout)
+
             if self._length_fmt:
                 header = self._socket.recv(struct.calcsize(self._length_fmt))
                 # Peer closed
@@ -290,8 +295,15 @@ class TCPSocketTransmit(Transmit):
                 except socket.error as e:
                     print(f'{e}')
                     break
+        except (socket.error, ConnectionError, ValueError) as err:
+            # A closed or reset socket has nothing to flush: report it as a
+            # transmit error so the controller handles a lost connection
+            raise TransmitException(err)
         finally:
-            self._socket.settimeout(self.timeout)
+            try:
+                self._socket.settimeout(self.timeout)
+            except (socket.error, OSError, ValueError):
+                pass
 
     def flush_with_timeout(self, timeout: Optional[float] = None):
         self.flush(timeout)

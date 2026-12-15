@@ -11,6 +11,7 @@ from ..protocol.template import (
     CommunicationController,
     CommunicationControllerConnectError,
     CommunicationEvent,
+    CommunicationEventHandle,
     CommunicationObject,
     CommunicationObjectDecodeError,
 )
@@ -95,6 +96,69 @@ class SlowTimeoutTransmit(FakeTransmit):
         raise TransmitWarning('Receive data timeout!')
 
 
+class GatedTransmit(FakeTransmit):
+    """The first rx call blocks until the gate is released, later calls reply at once"""
+
+    def __init__(self, fail_first: bool = False):
+        super().__init__()
+        self.gate = threading.Event()
+        self.first_entered = threading.Event()
+        self.fail_first = fail_first
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def rx(self, size: int, timeout: float = 0.0) -> bytes:
+        with self._lock:
+            self.calls += 1
+            call = self.calls
+        self.rx_entered.set()
+        self.first_entered.set()
+        if call == 1:
+            self.gate.wait(2.0)
+            if self.fail_first:
+                raise TransmitException('stale worker read failed')
+        return b'ok'
+
+
+class BufferedTransmit(FakeTransmit):
+    """rx replies from a buffer, flush drops the buffered bytes, tx can be gated"""
+
+    def __init__(self):
+        super().__init__()
+        self.flushed = 0
+        self.tx_gate = threading.Event()
+        self.tx_gate.set()
+        self.tx_entered = threading.Event()
+
+    def flush(self):
+        self.flushed += 1
+        self.responses.clear()
+
+    def flush_with_timeout(self, timeout: float = None):
+        self.flush()
+
+    def tx(self, data: bytes) -> bool:
+        self.tx_data.append(data)
+        self.tx_entered.set()
+        self.tx_gate.wait(2.0)
+        return True
+
+
+class FlushErrorTransmit(FakeTransmit):
+    """Section check keeps failing and flushing raises, like a TCP socket closed by the peer"""
+
+    def __init__(self, error: Exception):
+        super().__init__()
+        self.error = error
+        self.responses = [b'bad-response'] * 3
+
+    def flush_with_timeout(self, timeout: float = None):
+        raise self.error
+
+    def flush(self):
+        raise self.error
+
+
 class FakeController(CommunicationController):
     SimulateWithoutResponse = object()
 
@@ -124,6 +188,20 @@ class FakeController(CommunicationController):
 
     def _section_check(self, request: CommunicationObject, response: CommunicationObject, cost_time: float) -> bool:
         return response.raw != b'bad-response'
+
+
+class WorkerTrackingController(FakeController):
+    def __init__(self, *args, **kwargs):
+        super(WorkerTrackingController, self).__init__(*args, **kwargs)
+        self.worker_starts = []
+        self.worker_exits = []
+
+    def thread_comm_with_device(self, worker):
+        self.worker_starts.append(worker.id)
+        try:
+            super(WorkerTrackingController, self).thread_comm_with_device(worker)
+        finally:
+            self.worker_exits.append(worker.id)
 
 
 class CommunicationObjectTest(unittest.TestCase):
@@ -282,6 +360,116 @@ class CommunicationControllerTest(unittest.TestCase):
         self.assertNotIn(CommunicationEvent.Type.Disconnected, types)
         self.assertTrue(self.controller.is_timeout())
 
+    def test_stale_response_discarded_after_timeout(self):
+        transmit = BufferedTransmit()
+        events = []
+        controller = FakeController(transmit, events)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        self.assertIsNone(controller.send_sync_request(b'first', timeout=0.2))
+        # The caller returns on cancel, the worker still has to mark the link dirty
+        deadline = time.perf_counter() + 1.0
+        while not controller._dirty.is_set() and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(controller._dirty.is_set())
+
+        # The late response of the timed out request must not be taken as the next one
+        transmit.responses.append(b'late-response')
+        self.assertIsNone(controller.send_sync_request(b'second', timeout=0.3))
+        self.assertEqual(transmit.responses, [])
+        self.assertGreaterEqual(transmit.flushed, 1)
+
+    def test_cancel_between_tx_and_mark_sent_discards_stale_response(self):
+        transmit = BufferedTransmit()
+        events = []
+        controller = FakeController(transmit, events)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        transmit.tx_gate.clear()
+        result = []
+        requester = threading.Thread(
+            target=lambda: result.append(controller.send_sync_request(
+                b'cancelled', timeout=0.2, queue_timeout=0.2, request_timeout=0.2
+            ))
+        )
+        requester.start()
+        self.assertTrue(transmit.tx_entered.wait(1.0))
+        time.sleep(0.3)          # the caller gives up while tx() is still blocked
+        transmit.tx_gate.set()
+        requester.join(2.0)
+
+        self.assertEqual(result, [None])
+        deadline = time.perf_counter() + 1.0
+        while not controller._dirty.is_set() and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(controller._dirty.is_set())
+
+        # The frame was really sent, its response must not answer the next request
+        transmit.responses.append(b'late-response')
+        self.assertIsNone(controller.send_sync_request(b'next', timeout=0.3))
+        self.assertEqual(transmit.responses, [])
+
+    def test_cancelled_during_dirty_settle_is_not_sent(self):
+        transmit = BufferedTransmit()
+        events = []
+        controller = FakeController(transmit, events)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        self.assertIsNone(controller.send_sync_request(b'first', timeout=0.2))
+        deadline = time.perf_counter() + 1.0
+        while not controller._dirty.is_set() and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        tx_count = len(transmit.tx_data)
+
+        controller.DirtySettleTime = 0.3
+        self.assertIsNone(controller.send_sync_request(
+            b'second', timeout=0.2, queue_timeout=0.05, request_timeout=0.2
+        ))
+        time.sleep(0.5)          # let the worker wake up from the dirty settle
+
+        # The request was cancelled while settling, it must not be sent anymore
+        self.assertEqual(len(transmit.tx_data), tx_count)
+
+    def test_section_end_reports_periodic_timeout(self):
+        transmit = FakeTransmit()
+        events = []
+        controller = FakeController(transmit, events, request_cls=FakePeriodicRequest)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        self.assertIsNone(controller.send_sync_request(b'periodic', timeout=1.0))
+
+        ends = [e for e in events if e.type == CommunicationEvent.Type.SectionEnd]
+        self.assertEqual(len(ends), 1)
+        section = ends[-1].data.section
+        self.assertEqual(section.request.raw, b'periodic')
+        self.assertIsInstance(section.response, TransmitWarning)
+
+    def test_section_end_reports_cancelled_request(self):
+        transmit = SlowTimeoutTransmit()
+        events = []
+        controller = FakeController(transmit, events)
+        controller.connect(('fake', 0), 0.1)
+        self.addCleanup(self._destroy, controller)
+
+        result = controller.send_sync_request(
+            b'request', timeout=0.2, queue_timeout=5.0, request_timeout=0.15
+        )
+
+        self.assertIsNone(result)
+        # The caller returns on cancel, the worker still has to close its section
+        deadline = time.perf_counter() + 1.0
+        ends = []
+        while not ends and time.perf_counter() < deadline:
+            ends = [e for e in events if e.type == CommunicationEvent.Type.SectionEnd]
+            time.sleep(0.01)
+
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[-1].data.section.request.raw, b'request')
+
     def test_cancelled_request_does_not_report_timeout(self):
         transmit = SlowTimeoutTransmit()
         events = []
@@ -364,6 +552,82 @@ class CommunicationControllerTest(unittest.TestCase):
         # The second disconnect must not leave a task behind to tear down the
         # connection that was re-established in the meantime
         self.assertTrue(transmit.connected)
+
+    def test_reconnect_does_not_leak_previous_worker(self):
+        transmit = GatedTransmit()
+        controller = WorkerTrackingController(transmit)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        controller.send_async_request(b'first')
+        self.assertTrue(transmit.first_entered.wait(1.0))
+
+        # Reconnect while the old worker is still blocked inside rx
+        controller.disconnect()
+        self.assertTrue(controller.connect(('fake', 0), 0.05))
+        controller.send_async_request(b'second')
+        time.sleep(0.1)
+        transmit.gate.set()
+        self._wait_worker_exit(controller, 1)
+
+        self.assertEqual(controller.worker_starts, [1, 2])
+        self.assertIn(1, controller.worker_exits)
+        self.assertNotIn(2, controller.worker_exits)
+        self.assertTrue(controller.connected)
+
+    def test_stale_worker_exception_keeps_new_connection(self):
+        transmit = GatedTransmit(fail_first=True)
+        controller = WorkerTrackingController(transmit)
+        controller.connect(('fake', 0), 0.05)
+        self.addCleanup(self._destroy, controller)
+
+        controller.send_async_request(b'first')
+        self.assertTrue(transmit.first_entered.wait(1.0))
+        controller.disconnect()
+        self.assertTrue(controller.connect(('fake', 0), 0.05))
+
+        result = []
+        waiter = threading.Thread(
+            target=lambda: result.append(controller.send_sync_request(b'second', timeout=1.0))
+        )
+        waiter.start()
+        transmit.gate.set()
+        waiter.join(2.0)
+        self._wait_worker_exit(controller, 1)
+
+        self.assertEqual(result, [b'ok'])
+        # The stale worker took the exception path, it must not disconnect the
+        # connection that was established in the meantime
+        self.assertTrue(controller.connected)
+        self.assertFalse(controller.is_stopping)
+        self.assertIn(1, controller.worker_exits)
+
+    def test_transport_error_does_not_kill_worker(self):
+        for error in (OSError(10038, 'operation attempted on a non-socket'),
+                      TransmitException('socket closed')):
+            with self.subTest(error=type(error).__name__):
+                transmit = FlushErrorTransmit(error)
+                events = []
+                controller = WorkerTrackingController(transmit, events)
+                controller.connect(('fake', 0), 0.05)
+                self.addCleanup(self._destroy, controller)
+
+                self.assertIsNone(controller.send_sync_request(b'request', timeout=1.0))
+
+                deadline = time.perf_counter() + 1.0
+                while not controller.is_stopping and time.perf_counter() < deadline:
+                    time.sleep(0.01)
+
+                # The worker reported the failure and dropped the connection instead
+                # of dying with an uncaught exception
+                self.assertTrue(controller.is_stopping)
+                self.assertIn(CommunicationEvent.Type.Exception, [e.type for e in events])
+                self._wait_worker_exit(controller, 1)
+                self.assertIn(1, controller.worker_exits)
+
+                transmit.responses = [b'ok']
+                self.assertTrue(controller.connect(('fake', 0), 0.05))
+                self.assertEqual(controller.send_sync_request(b'again', timeout=1.0), b'ok')
 
     def test_connect_failure_keeps_communication_disabled(self):
         self.controller.disconnect()
@@ -457,6 +721,12 @@ class CommunicationControllerTest(unittest.TestCase):
         controller.task_disconnect(False)
         controller._tasklet.destroy()
 
+    @staticmethod
+    def _wait_worker_exit(controller: WorkerTrackingController, worker_id: int, timeout: float = 2.0):
+        deadline = time.perf_counter() + timeout
+        while worker_id not in controller.worker_exits and time.perf_counter() < deadline:
+            time.sleep(0.01)
+
 
 class TCPCommunicationControllerTest(unittest.TestCase):
     def test_flush_honors_timeout_budget(self):
@@ -470,6 +740,20 @@ class TCPCommunicationControllerTest(unittest.TestCase):
         transmit.flush_with_timeout(0.05)
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 0.3)
+
+    def test_closed_socket_raises_transmit_exception(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.1)
+        transmit.disconnect()
+
+        # A peer close leads rx() to disconnect the socket, following flush/rx must
+        # surface a transmit error instead of an uncaught OSError
+        with self.assertRaises(TransmitException):
+            transmit.flush_with_timeout(0.05)
+        with self.assertRaises(TransmitException):
+            transmit.rx(0)
 
     def test_socket_pair_roundtrip(self):
         controller_socket, peer = socket.socketpair()
@@ -523,6 +807,43 @@ class TransmitFlushTest(unittest.TestCase):
                     transmit.flush_with_timeout(budget)
                 flush.assert_called_once_with(budget)
                 transmit.disconnect()
+
+
+class CommunicationEventHandleTest(unittest.TestCase):
+    def test_connection_lost_event(self):
+        event = CommunicationEvent.connection_lost('no response')
+        self.assertEqual(event.type, CommunicationEvent.Type.CommunicationLost)
+        self.assertEqual(event.data, 'no response')
+
+    def test_handle_receives_communication_lost(self):
+        received = []
+
+        class Handler(CommunicationEventHandle):
+            def handleCommEventLogging(self, msg): pass
+            def handleCommEventTimeout(self, exp): pass
+            def handleCommEventRestore(self, arg): pass
+            def handleCommEventException(self, exp): pass
+            def handleCommEventConnected(self, arg): pass
+            def handleCommEventDisconnected(self, exp): pass
+
+            def handleCommEventCommunicationLost(self, msg):
+                received.append(msg)
+
+        Handler()(CommunicationEvent.connection_lost('lost'))
+        self.assertEqual(received, ['lost'])
+
+    def test_handle_without_communication_lost_stays_compatible(self):
+        class Handler(CommunicationEventHandle):
+            def handleCommEventLogging(self, msg): pass
+            def handleCommEventTimeout(self, exp): pass
+            def handleCommEventRestore(self, arg): pass
+            def handleCommEventException(self, exp): pass
+            def handleCommEventConnected(self, arg): pass
+            def handleCommEventDisconnected(self, exp): pass
+
+        # A subclass written before CommunicationLost existed stays instantiable
+        handler = Handler()
+        handler(CommunicationEvent.connection_lost('lost'))
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ import time
 import queue
 import typing
 import logging
+import traceback
 import threading
 import contextlib
 import collections
@@ -19,6 +20,8 @@ __all__ = ['CommunicationEvent', 'CommunicationEventHandle',
            'CommunicationObject', 'CommunicationObjectDecodeError', 'CommunicationSection']
 
 CommunicationSection = collections.namedtuple('CommunicationSection', 'request response')
+# One communication worker: its connection generation and its own stop event
+WorkerContext = collections.namedtuple('WorkerContext', 'id stop_event')
 
 
 class CommunicationEvent(CustomEvent):
@@ -71,6 +74,10 @@ class CommunicationEvent(CustomEvent):
         return cls(cls.Type.Disconnected, data=desc)
 
     @classmethod
+    def connection_lost(cls, msg: str):
+        return cls(cls.Type.CommunicationLost, data=msg)
+
+    @classmethod
     def state_changed(cls, state: typing.Any):
         return cls(cls.Type.StateChanged, data=state)
 
@@ -88,6 +95,7 @@ class CommunicationEventHandle(abc.ABC):
             CommunicationEvent.Type.Exception: self.handleCommEventException,
             CommunicationEvent.Type.Connected: self.handleCommEventConnected,
             CommunicationEvent.Type.Disconnected: self.handleCommEventDisconnected,
+            CommunicationEvent.Type.CommunicationLost: self.handleCommEventCommunicationLost
         }.get(event.type)
 
         if callable(handle):
@@ -117,6 +125,10 @@ class CommunicationEventHandle(abc.ABC):
 
     @abc.abstractmethod
     def handleCommEventDisconnected(self, exp: Exception):
+        pass
+
+    def handleCommEventCommunicationLost(self, msg: str):
+        """Optional hook: a default no-op keeps subclasses written before it existed working"""
         pass
 
 
@@ -254,6 +266,10 @@ class CommunicationObjectDecodeError(Exception):
 
 class CommunicationController(abc.ABC):
     MsgPriority = collections.namedtuple('MsgPriority', 'High Middle Low')(*range(3))
+    # A failed or cancelled request leaves its response in flight: settle a moment and
+    # drop the input before the next request, otherwise it is taken as the next response
+    DirtySettleTime = 0.03
+    FlushTimeout = 0.05
 
     def __init__(self,
                  event_cls,
@@ -284,13 +300,18 @@ class CommunicationController(abc.ABC):
         self._retry_times = retry
         self._enable_sim = False
         self._queue = queue.PriorityQueue()
-        self._exit = ThreadSafeBool(False)
         self._timeout = ThreadSafeBool(False)
         self._timeout_cnt = ThreadSafeInteger(0)
         self._section_seq = ThreadSafeInteger(0)
         self._latest_section = CommunicationSection(None, None)
         self._active_request = None
         self._disconnect_task_id = None
+        # Worker isolation: every connection gets its own stop event and a worker id,
+        # a worker started before a reconnect must never touch the new connection
+        self._worker_id = ThreadSafeInteger(0)
+        self._stop_event = None
+        # The last request finished without consuming its response (timeout/cancel)
+        self._dirty = ThreadSafeBool(False)
 
         self._cur_state = ThreadLockAndDataWrap(None)
         self._prev_state = ThreadLockAndDataWrap(None)
@@ -335,6 +356,11 @@ class CommunicationController(abc.ABC):
     def is_timeout(self) -> bool:
         return self._timeout.is_set()
 
+    @property
+    def is_stopping(self) -> bool:
+        """The current connection has been asked to stop, no new request is accepted"""
+        return self._stop_event is not None and self._stop_event.is_set()
+
     def is_comm_idle(self, remain: int = 1) -> bool:
         return self._queue.qsize() <= remain
 
@@ -361,7 +387,8 @@ class CommunicationController(abc.ABC):
             self._tasklet.resume_task(self._fetch_state_tid.id)
 
     def disconnect(self, send_event: bool = False):
-        self._exit.set()
+        if self._stop_event is not None:
+            self._stop_event.set()
         self.pause_fetch_state(True)
         self._cancel_pending_requests()
 
@@ -411,11 +438,15 @@ class CommunicationController(abc.ABC):
         except Exception as e:
             raise CommunicationControllerConnectError(e)
         else:
-            self._exit.clear()
             self._timeout.clear()
             self._timeout_cnt.reset()
             self._section_seq.reset()
-            threading.Thread(target=self.thread_comm_with_device, daemon=True).start()
+            # New connection: new worker id and a fresh stop event, the worker of a
+            # previous connection keeps its already set stop event and exits
+            worker = WorkerContext(self._worker_id.increase(), threading.Event())
+            self._stop_event = worker.stop_event
+            self._dirty.clear()
+            threading.Thread(target=self.thread_comm_with_device, args=(worker,), daemon=True).start()
             self._connect_callback()
             self.pause_fetch_state(False)
             self.info_msg(f'Connected: {address}, timeout:{timeout}')
@@ -451,7 +482,8 @@ class CommunicationController(abc.ABC):
 
     def task_disconnect(self, send_event: bool):
         self._disconnect_task_id = None
-        self._exit.set()
+        if self._stop_event is not None:
+            self._stop_event.set()
         self._cancel_pending_requests()
         self._transmit.disconnect()
         self._disconnect_callback()
@@ -494,7 +526,7 @@ class CommunicationController(abc.ABC):
         return wrap.wait_response() if self.send_request_wrap(wrap, pr) else None
 
     def send_request_wrap(self, request: CommunicationObject, priority: typing.Optional[int] = None) -> bool:
-        if not self._transmit.connected or self._exit.is_set():
+        if not self._transmit.connected or self.is_stopping:
             return False
 
         if not isinstance(request, CommunicationObject):
@@ -547,6 +579,8 @@ class CommunicationController(abc.ABC):
     def section(self, request: CommunicationObject):
         self.send_event(self._event_cls.section_start(self._section_seq.data))
         self.log_msg_by_request(request, f'[Section: {self._section_seq.data: 07d}]')
+        # A cancelled request may never record an outcome, bind the section to it anyway
+        self._latest_section = CommunicationSection(request, None)
 
         try:
             yield
@@ -555,12 +589,22 @@ class CommunicationController(abc.ABC):
             self._latest_section = CommunicationSection(request, e)
             raise e
         finally:
-            self.send_event(self._event_cls.section_end(self._section_seq.data, self._latest_section))
+            section = self._latest_section
+            if section.request is not request:
+                section = CommunicationSection(request, None)
+            self.send_event(self._event_cls.section_end(self._section_seq.data, section))
             self.log_msg_by_request(request, '>>>\r\n')
             self._section_seq.increase()
 
-    def _request_can_continue(self, request: CommunicationObject) -> bool:
-        if self._exit or request.is_cancelled() or request.is_completed():
+    def _worker_active(self, worker: WorkerContext) -> bool:
+        """The worker still owns the active connection"""
+        return not worker.stop_event.is_set() and self._worker_id.data == worker.id
+
+    def _request_can_continue(self, request: CommunicationObject, worker: WorkerContext) -> bool:
+        # A worker from a previous connection must not touch the new connection
+        if not self._worker_active(worker):
+            return False
+        if request.is_cancelled() or request.is_completed():
             return False
         remaining = request.remaining_time()
         if remaining is not None and remaining <= 0.0:
@@ -586,15 +630,30 @@ class CommunicationController(abc.ABC):
         if delay > 0.0:
             time.sleep(delay)
 
-    def _flush_request(self, request: CommunicationObject):
-        remaining = request.remaining_time()
-        if remaining is not None and remaining <= 0.0:
-            request.cancel()
-            return
-        self._transmit.flush_with_timeout(remaining)
+    def _flush_request(self, request: CommunicationObject, budget: typing.Optional[float] = None):
+        if budget is None:
+            remaining = request.remaining_time()
+            if remaining is not None and remaining <= 0.0:
+                request.cancel()
+                return
+            budget = remaining
+        self._transmit.flush_with_timeout(budget)
 
-    def _handle_request(self, request: CommunicationObject):
-        if not self._request_can_continue(request):
+    def _prepare_transmit(self, request: CommunicationObject, worker: WorkerContext) -> bool:
+        """Drop the stale response of a failed or cancelled request before sending"""
+        if not self._dirty.is_set():
+            return True
+
+        # Give the late response of the previous request time to arrive, then discard
+        # whatever is already in the input buffer
+        time.sleep(self.DirtySettleTime)
+        self._dirty.clear()
+        self._flush_request(request, self.FlushTimeout)
+        # The request may have been cancelled while settling: do not send it
+        return self._request_can_continue(request, worker)
+
+    def _handle_request(self, request: CommunicationObject, worker: WorkerContext):
+        if not self._request_can_continue(request, worker):
             # Complete it so the caller is not blocked until its own deadline
             request.fail()
             return
@@ -605,13 +664,19 @@ class CommunicationController(abc.ABC):
             return
 
         retry = 0
+        sent = responded = False
         max_retry_times = 1 if request.is_periodic() else self._retry_times
         with self.section(request):
-            while retry < max_retry_times and self._request_can_continue(request):
+            while retry < max_retry_times and self._request_can_continue(request, worker):
                 try:
+                    # Drop the stale response of a previous failed request first
+                    if not self._prepare_transmit(request, worker):
+                        break
+
                     # Send request
                     start_time = time.perf_counter()
                     self._transmit.tx(request.to_bytes())
+                    sent = True
                     if not request.mark_sent():
                         break
 
@@ -621,6 +686,11 @@ class CommunicationController(abc.ABC):
                     data = self._receive_response(request)
                     cost_time = time.perf_counter() - start_time
 
+                    # The connection may have been re-established while waiting, the
+                    # response then may belong to the new connection: drop it
+                    if not self._worker_active(worker):
+                        break
+
                     # Decode and check response
                     try:
                         response = self._response_cls.from_bytes(request, data)
@@ -629,7 +699,7 @@ class CommunicationController(abc.ABC):
                         raw = ' '.join([f'{x:02X}' for x in data])
                         self.error_msg(f'Decode {request} response error: {e}, (Raw: {raw})')
                         self._latest_section = CommunicationSection(request, e)
-                        if retry < max_retry_times and self._request_can_continue(request):
+                        if retry < max_retry_times and self._request_can_continue(request, worker):
                             self._flush_request(request)
                             continue
                         break
@@ -639,7 +709,7 @@ class CommunicationController(abc.ABC):
                         retry += 1
                         self.error_msg(f'Section check failed: {request!r} {response!r}')
                         self._latest_section = CommunicationSection(request, response)
-                        if retry < max_retry_times and self._request_can_continue(request):
+                        if retry < max_retry_times and self._request_can_continue(request, worker):
                             self._flush_request(request)
                             continue
 
@@ -655,6 +725,7 @@ class CommunicationController(abc.ABC):
                         self.send_event(self._event_cls(type_=CommunicationEvent.Type.Restore))
 
                     self._response_handle(request, response)
+                    responded = True
                     # Complete the request even when the handler only emits events
                     # (get_temp/get_version/settings write); no-op if already completed
                     request.set_response(None)
@@ -674,13 +745,14 @@ class CommunicationController(abc.ABC):
                         if self._timeout_cnt.increase() == 3:
                             msg = 'The number of timeouts exceeds the upper limit'
                             self.error_msg(msg)
-                            self.send_event(self._event_cls(
-                                type_=CommunicationEvent.Type.CommunicationLost, data=msg
-                            ))
+                            self.send_event(self._event_cls.connection_lost(msg))
 
                     self.error_msg(f'[{self.__class__.__name__}] Communication warning: {e}({request})')
+                    # Record the last attempt even for a cancelled or periodic request,
+                    # they do not report an event but still own a section
+                    self._latest_section = CommunicationSection(request, e)
 
-                    if retry < max_retry_times and self._request_can_continue(request):
+                    if retry < max_retry_times and self._request_can_continue(request, worker):
                         self.warn_msg(f'[{self.__class__.__name__}] retry[{retry}]: {e}({request})')
                         self._flush_request(request)
                         self._retry_wait(request, retry)
@@ -692,23 +764,31 @@ class CommunicationController(abc.ABC):
                         break
 
                     type_ = CommunicationEvent.Type.Timeout if is_timeout else CommunicationEvent.Type.Warning
-                    if is_timeout:
-                        self._latest_section = CommunicationSection(request, e)
-
                     self.send_event(self._event_cls(type_=type_, data=f'{e}'))
                     break
                 except self._catch_exception as e:
-                    self.disconnect(send_event=True)
                     self.error_msg(f'[{self.__class__.__name__}] Communication exception: {e}({request})')
                     self._latest_section = CommunicationSection(request, e)
-                    self.send_event(self._event_cls.exception(f'Communication exception：{e}'))
+                    # A worker of a previous connection must not tear down the new one
+                    if self._worker_active(worker):
+                        self.disconnect(send_event=True)
+                        self.send_event(self._event_cls.exception(f'Communication exception：{e}'))
                     break
+
+        if sent and not responded and self._worker_active(worker):
+            # Nobody reads the response of this request anymore, drop what already
+            # arrived and let the next request settle before it is sent
+            self._dirty.set()
+            try:
+                self._transmit.flush_with_timeout(self.FlushTimeout)
+            except Exception as e:
+                self.error_msg(f'[{self.__class__.__name__}] Discard stale input failed: {e}')
 
         if not request.is_cancelled():
             request.fail()
 
-    def thread_comm_with_device(self):
-        while not self._exit:
+    def thread_comm_with_device(self, worker: WorkerContext):
+        while self._worker_active(worker):
             try:
                 _, request = self._queue.get(timeout=0.01)
             except (queue.Empty, TypeError) as e:
@@ -721,9 +801,26 @@ class CommunicationController(abc.ABC):
 
             self._active_request = request
             try:
-                self._handle_request(request)
+                self._handle_request(request, worker)
+            except Exception as e:
+                # An unexpected transport error must not kill the worker silently:
+                # report it, fail the request and drop the connection
+                self.error_msg(f'[{self.__class__.__name__}] Unhandled request exception: {e}\n'
+                               f'{traceback.format_exc()}')
+                self._latest_section = CommunicationSection(request, e)
+                if not request.is_cancelled():
+                    request.fail()
+                if self._worker_active(worker):
+                    self.disconnect(send_event=True)
+                    self.send_event(self._event_cls.exception(f'Communication exception：{e}'))
+                break
             finally:
-                self._active_request = None
+                if self._active_request is request:
+                    self._active_request = None
 
-        self._cancel_pending_requests()
-        print(f'[{self.__class__.__name__}]: thread_comm_with_device exit({self._exit.is_set()})!!!')
+        # Exit path: the stop event is surely set, only check it is still the owner
+        if self._worker_id.data == worker.id:
+            self._cancel_pending_requests()
+
+        print(f'[{self.__class__.__name__}]: thread_comm_with_device exit(worker={worker.id},'
+              f' stop={worker.stop_event.is_set()})!!!')
