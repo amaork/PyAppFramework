@@ -2737,7 +2737,7 @@ class JsonSettingWidget(BasicJsonSettingWidget):
                                 lambda x: self.settingChangedDetail.emit(select_value.property("data"), x)
                             )
                             btn_group.buttonClicked.connect(lambda x: select_value.setValue(x.property("id")))
-                except (TypeError, ValueError, IndexError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
+                except (TypeError, ValueError, IndexError, KeyError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
                     print("{}".format(err))
 
             row += 1
@@ -3146,7 +3146,7 @@ class JsonSettingWidget(BasicJsonSettingWidget):
                 layout.addWidget(widget)
                 layout.addWidget(button)
                 return layout
-        except (IndexError, ValueError):
+        except (IndexError, ValueError, KeyError):
             pass
 
         # Set property for ComponentManager get data
@@ -3212,7 +3212,7 @@ class MultiJsonSettingsWidget(BasicJsonSettingWidget):
 
                 if ui_input.is_readonly():
                     self.frozen_columns.append(column)
-            except (TypeError, ValueError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
+            except (TypeError, ValueError, KeyError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
                 print("{}".format(err))
 
         # Set table filters
@@ -3348,7 +3348,7 @@ class MultiGroupJsonSettingsWidget(BasicJsonSettingWidget):
                     widget_layout.addWidget(box, row, column, 1, span)
                     self.widget_list.append(box_widget)
                     column += 1
-                except (TypeError, ValueError, IndexError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
+                except (TypeError, ValueError, IndexError, KeyError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
                     print("{}".format(err))
 
             row += 1
@@ -3474,7 +3474,7 @@ class MultiTabJsonSettingsWidget(QTabWidget):
                 self.widget_list.append(widget)
                 tab_layout.addWidget(widget)
                 self.insertTab(self.count(), widget, tab_setting.name)
-            except (TypeError, ValueError, IndexError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
+            except (TypeError, ValueError, IndexError, KeyError, json.JSONDecodeError, DynamicObjectDecodeError) as err:
                 print("{}".format(err))
 
     def __initData(self, data: dict):

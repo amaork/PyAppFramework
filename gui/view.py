@@ -481,7 +481,12 @@ class TableViewDelegate(QtWidgets.QItemDelegate):
             return None
 
         value = index.model().data(index, Qt.EditRole)
-        ComponentManager.setComponentData(editor, value)
+        # Loading model data must not schedule an automatic commit.
+        signals_blocked = editor.blockSignals(True)
+        try:
+            ComponentManager.setComponentData(editor, value)
+        finally:
+            editor.blockSignals(signals_blocked)
 
     def setModelData(self, editor: QtWidgets.QWidget, model: QtGui.QStandardItemModel, index: QtCore.QModelIndex):
         if not isinstance(index, QtCore.QModelIndex) or not isinstance(model, QtCore.QAbstractItemModel):

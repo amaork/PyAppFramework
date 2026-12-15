@@ -262,6 +262,47 @@ class UiInputSetting(DynamicObject):
         if not isinstance(self.data, data_type) or not isinstance(self.default, data_type):
             raise TypeError("default must match type, it require {!r}".format(data_type))
 
+        # Check speed select internal fields
+        if self.is_speed_select_type():
+            self.validateSpeedSelectCheck(self.check)
+
+    @staticmethod
+    def validateSpeedSelectCheck(check: dict):
+        required_keys = ('options', 'custom_index', 'minimum', 'maximum', 'step', 'decimals')
+        for key in required_keys:
+            if key not in check:
+                raise ValueError("check missing field: {!r}".format(key))
+
+        options = check['options']
+        if not isinstance(options, (list, tuple)) or not options:
+            raise ValueError("options must be a non-empty list or tuple")
+        if not all(isinstance(option, str) for option in options):
+            raise TypeError("options must contain only strings")
+
+        custom_index = check['custom_index']
+        if not isinstance(custom_index, int) or isinstance(custom_index, bool) \
+                or not 0 <= custom_index < len(options):
+            raise ValueError("custom_index is out of range")
+
+        minimum, maximum = check['minimum'], check['maximum']
+        if not isinstance(minimum, (int, float)) or isinstance(minimum, bool) \
+                or not isinstance(maximum, (int, float)) or isinstance(maximum, bool):
+            raise TypeError("minimum and maximum must be numbers")
+        if minimum > maximum:
+            raise ValueError("minimum must not be greater than maximum")
+
+        step = check['step']
+        if not isinstance(step, (int, float)) or isinstance(step, bool):
+            raise TypeError("step must be a number")
+        if step <= 0:
+            raise ValueError("step must be greater than zero")
+
+        decimals = check['decimals']
+        if not isinstance(decimals, int) or isinstance(decimals, bool):
+            raise TypeError("decimals must be an integer")
+        if decimals < 0:
+            raise ValueError("decimals must not be negative")
+
     def get_data(self) -> Any:
         return self.data
 

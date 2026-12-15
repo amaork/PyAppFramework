@@ -1075,6 +1075,7 @@ class SpeedSelectWidget(QtWidgets.QWidget):
         if not self.ui_pct.minimum() <= pct <= self.ui_pct.maximum():
             pct = self.__default_pct
 
+        before = self.getData()
         gear_signals_blocked = self.ui_gear.blockSignals(True)
         pct_signals_blocked = self.ui_pct.blockSignals(True)
         try:
@@ -1084,6 +1085,10 @@ class SpeedSelectWidget(QtWidgets.QWidget):
             self.ui_gear.blockSignals(gear_signals_blocked)
             self.ui_pct.blockSignals(pct_signals_blocked)
         self.__updateCustomInput()
+
+        after = self.getData()
+        if after != before:
+            self.dataChanged.emit(after)
 
     def slotGearChanged(self, _index: int):
         self.__updateCustomInput()
