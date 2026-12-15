@@ -52,7 +52,7 @@ class LoggingSerialPort:
             self._log_callback(f'TX failed: {e}', logging.ERROR)
             raise
 
-    def read(self, size: int) -> bytes:
+    def read(self, size: int = 1) -> bytes:
         try:
             data = self._serial_port.read(size)
         except Exception as e:
