@@ -4,6 +4,7 @@ import typing
 import datetime
 import contextlib
 import collections
+import shiboken2
 from PySide2.QtCore import Qt
 from PySide2 import QtCore, QtGui, QtWidgets
 
@@ -406,7 +407,7 @@ class TableViewDelegate(QtWidgets.QItemDelegate):
         self._itemWidgetDict = dict()
         self._itemDelegateSettings = dict()
         self._columnDelegateSettings = dict()
-        self._tasklet = Tasklet(name=self.__class__.__name__)
+        self._delayCommitTimers = dict()
         self._autoCommitAndCloseEditor = autoCommitAndCloseEditor
         self._autoCommitAndCloseEditorDelay = autoCommitAndCloseEditorDelay
 
@@ -464,9 +465,11 @@ class TableViewDelegate(QtWidgets.QItemDelegate):
             widget = JsonSettingWidget.createInputWidget(settings, parent=parent)
             widget.setFocus()
             if self._autoCommitAndCloseEditor:
+                task_key = (id(widget), index.row(), index.column())
+                widget.destroyed.connect(lambda *_, key=task_key: self.cancelDelayCommit(key))
                 ComponentManager.connectComponentSignalAndSlot(
                     widget, lambda data: self.delayCommitAndCloseEditor(
-                        self._autoCommitAndCloseEditorDelay, widget, data, index
+                        self._autoCommitAndCloseEditorDelay, widget, index
                     )
                 )
 
@@ -493,12 +496,48 @@ class TableViewDelegate(QtWidgets.QItemDelegate):
                              option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex):
         editor.setGeometry(option.rect)
 
-    def delayCommitAndCloseEditor(self, delay: float, *args):
-        self._tasklet.add_task(Task(self.commitAndCloseEditor, args=args, timeout=delay))
+    def delayCommitAndCloseEditor(self, delay: float, editor: QtWidgets.QWidget, index: QtCore.QModelIndex):
+        task_key = (id(editor), index.row(), index.column())
+        timer = self._delayCommitTimers.get(task_key)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda key=task_key, ed=editor, idx=index: self.commitDelayTask(key, ed, idx)
+            )
+            self._delayCommitTimers[task_key] = timer
+        else:
+            timer.stop()
+        timer.start(int(delay * 1000))
 
-    def commitAndCloseEditor(self, editor: QtWidgets.QWidget, data: typing.Any, index: QtCore.QModelIndex):
+    def cancelDelayCommit(self, task_key: tuple):
+        timer = self._delayCommitTimers.pop(task_key, None)
+        if isinstance(timer, QtCore.QTimer):
+            timer.stop()
+            timer.deleteLater()
+
+    def commitDelayTask(self, task_key: tuple, editor: QtWidgets.QWidget, index: QtCore.QModelIndex):
+        timer = self._delayCommitTimers.pop(task_key, None)
+        if isinstance(timer, QtCore.QTimer):
+            timer.deleteLater()
+        self.commitAndCloseEditor(editor, index)
+
+    @staticmethod
+    def isCurrentEditor(editor: QtWidgets.QWidget, index: QtCore.QModelIndex) -> bool:
+        parent = editor.parentWidget()
+        view = parent.parentWidget() if parent else None
+        return isinstance(view, QtWidgets.QAbstractItemView) and \
+            view.state() == QtWidgets.QAbstractItemView.EditingState and \
+            view.currentIndex() == index
+
+    def commitAndCloseEditor(self, editor: QtWidgets.QWidget, index: QtCore.QModelIndex):
+        if not index.isValid() or not shiboken2.isValid(editor) or not editor.isVisible():
+            return
+
+        should_close = self.isCurrentEditor(editor, index)
         self.commitData.emit(editor)
-        self.dataChanged.emit(index, data, self._private_data)
+        if should_close and shiboken2.isValid(editor) and editor.isVisible():
+            self.closeEditor.emit(editor, QtWidgets.QAbstractItemDelegate.NoHint)
 
 
 class SqliteQueryView(BasicWidget):
