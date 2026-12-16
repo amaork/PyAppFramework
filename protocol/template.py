@@ -310,6 +310,7 @@ class CommunicationController(abc.ABC):
         # a worker started before a reconnect must never touch the new connection
         self._worker_id = ThreadSafeInteger(0)
         self._stop_event = None
+        self._worker_thread = None
         # The last request finished without consuming its response (timeout/cancel)
         self._dirty = ThreadSafeBool(False)
 
@@ -427,10 +428,24 @@ class CommunicationController(abc.ABC):
     def connect(self, address: Transmit.Address, timeout: float, enable_sim: bool = False) -> bool:
         # A disconnect is completed asynchronously: finish it before connecting again,
         # otherwise the pending task would tear down the new connection later
+        old_worker = self._worker_thread
         if self._disconnect_task_id is not None:
             self._tasklet.del_task(self._disconnect_task_id)
             self._disconnect_task_id = None
             self.task_disconnect(False)
+        elif old_worker is not None or self._stop_event is not None:
+            if self._transmit.connected:
+                self.task_disconnect(False)
+            else:
+                if self._stop_event is not None:
+                    self._stop_event.set()
+                self._cancel_pending_requests()
+
+        if old_worker is not None and old_worker is not threading.current_thread():
+            # Wait briefly for a worker that is between checks to exit. A worker still
+            # blocked in old I/O holds its own pinned socket/port and leaves on return.
+            old_worker.join(timeout=min(max(self.timeout, 0.05), 0.2))
+        self._worker_thread = None
 
         try:
             self._enable_sim = enable_sim
@@ -446,7 +461,9 @@ class CommunicationController(abc.ABC):
             worker = WorkerContext(self._worker_id.increase(), threading.Event())
             self._stop_event = worker.stop_event
             self._dirty.clear()
-            threading.Thread(target=self.thread_comm_with_device, args=(worker,), daemon=True).start()
+            thread = threading.Thread(target=self.thread_comm_with_device, args=(worker,), daemon=True)
+            self._worker_thread = thread
+            thread.start()
             self._connect_callback()
             self.pause_fetch_state(False)
             self.info_msg(f'Connected: {address}, timeout:{timeout}')
@@ -641,12 +658,16 @@ class CommunicationController(abc.ABC):
 
     def _prepare_transmit(self, request: CommunicationObject, worker: WorkerContext) -> bool:
         """Drop the stale response of a failed or cancelled request before sending"""
+        if not self._worker_active(worker):
+            return False
         if not self._dirty.is_set():
             return True
 
         # Give the late response of the previous request time to arrive, then discard
         # whatever is already in the input buffer
         time.sleep(self.DirtySettleTime)
+        if not self._worker_active(worker):
+            return False
         self._dirty.clear()
         self._flush_request(request, self.FlushTimeout)
         # The request may have been cancelled while settling: do not send it
@@ -681,6 +702,8 @@ class CommunicationController(abc.ABC):
                         break
 
                     self.log_msg_by_request(request, f'TX {"=" * 16}>: {request}')
+                    if not self._worker_active(worker):
+                        break
 
                     # Receive response, bounded by both I/O and request deadlines
                     data = self._receive_response(request)

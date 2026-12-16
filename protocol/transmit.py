@@ -120,6 +120,7 @@ class UARTTransmit(Transmit):
 
     def tx(self, data: bytes) -> bool:
         try:
+            serial_port = self.__serial
             header = b''
             checksum = struct.pack("<H", self.__checksum(data)) if callable(self.__checksum) else b''
             self.print_msg('tx: {0:03d} {1} (crc16:{2})'.format(len(data), self.hex_convert(data), checksum.hex()))
@@ -128,7 +129,7 @@ class UARTTransmit(Transmit):
                 header = struct.pack(self.__length_fmt, len(data) + struct.calcsize(self.__length_fmt))
 
             msg = header + data + checksum
-            if self.__serial.write(msg) != len(msg):
+            if serial_port.write(msg) != len(msg):
                 raise TransmitException('tx error')
             return True
         except serial.SerialException as err:
@@ -168,7 +169,8 @@ class UARTTransmit(Transmit):
             raise TransmitException(err)
 
     def flush(self):
-        self.__serial.flush()
+        serial_port = self.__serial
+        serial_port.flush()
 
     def print_msg(self, msg: str):
         if self.__verbose:
@@ -239,37 +241,49 @@ class TCPSocketTransmit(Transmit):
 
     def tx(self, data: bytes) -> bool:
         try:
+            sock = self._socket
             msg = struct.pack(self._length_fmt, len(data)) + data if self._length_fmt else data
-            return sum(tcp_socket_send_data(self._socket, msg)) == len(msg)
+            return sum(tcp_socket_send_data(sock, msg)) == len(msg)
         except socket.timeout as err:
             raise TransmitWarning(err)
         except (socket.error, ConnectionError) as err:
             raise TransmitException(err)
 
+    def _close_peer_socket(self, sock: socket.socket):
+        if sock is self._socket:
+            self.disconnect()
+            return
+
+        try:
+            sock.close()
+        except (socket.error, OSError):
+            pass
+
     def rx(self, size: int, timeout: float = 0.0) -> bytes:
         timeout = timeout or self.timeout
+        sock = self._socket
 
         try:
             if timeout:
-                self._socket.settimeout(timeout)
+                sock.settimeout(timeout)
 
             if self._length_fmt:
-                header = self._socket.recv(struct.calcsize(self._length_fmt))
+                header = sock.recv(struct.calcsize(self._length_fmt))
                 # Peer closed
                 if not header:
-                    self.disconnect()
+                    self._close_peer_socket(sock)
                     return header
 
                 # Get message length first
                 size = struct.unpack(self._length_fmt, header)[0]
 
             # Read payload data
-            data = tcp_socket_recv_data(self._socket, size)
+            data = tcp_socket_recv_data(sock, size)
 
             # Peer closed
             if not self._length_fmt and not data:
-                self.disconnect()
-                
+                self._close_peer_socket(sock)
+
             return data
         except socket.timeout as err:
             raise TransmitWarning(err)
@@ -279,6 +293,7 @@ class TCPSocketTransmit(Transmit):
             raise TransmitException(err)
 
     def flush(self, timeout: Optional[float] = None):
+        sock = self._socket
         budget = self.timeout if timeout is None else timeout
         deadline = time.perf_counter() + (budget if budget else self.DEFAULT_TIMEOUT)
         try:
@@ -286,9 +301,9 @@ class TCPSocketTransmit(Transmit):
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0.0:
                     break
-                self._socket.settimeout(remaining)
+                sock.settimeout(remaining)
                 try:
-                    if not self._socket.recv(1500):
+                    if not sock.recv(1500):
                         break
                 except socket.timeout:
                     continue
@@ -301,7 +316,7 @@ class TCPSocketTransmit(Transmit):
             raise TransmitException(err)
         finally:
             try:
-                self._socket.settimeout(self.timeout)
+                sock.settimeout(self.timeout)
             except (socket.error, OSError, ValueError):
                 pass
 
@@ -316,7 +331,8 @@ class TCPSocketTransmit(Transmit):
         self._connected.clear()
 
     def set_timeout(self, timeout: float):
-        self._socket.settimeout(timeout)
+        sock = self._socket
+        sock.settimeout(timeout)
         self._timeout = timeout
 
     def connect(self, address: Transmit.Address, timeout: float) -> bool:
