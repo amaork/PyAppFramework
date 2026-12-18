@@ -536,7 +536,7 @@ class TableViewDelegate(QtWidgets.QItemDelegate):
             view.currentIndex() == index
 
     def commitAndCloseEditor(self, editor: QtWidgets.QWidget, index: QtCore.QModelIndex):
-        if not index.isValid() or not shiboken2.isValid(editor) or not editor.isVisible():
+        if not index.isValid() or not shiboken2.isValid(editor):
             return
 
         should_close = self.isCurrentEditor(editor, index)
