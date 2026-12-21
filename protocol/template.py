@@ -302,6 +302,7 @@ class CommunicationController(abc.ABC):
         self._queue = queue.PriorityQueue()
         self._timeout = ThreadSafeBool(False)
         self._timeout_cnt = ThreadSafeInteger(0)
+        self._timeout_notified = ThreadSafeBool(False)
         self._section_seq = ThreadSafeInteger(0)
         self._latest_section = CommunicationSection(None, None)
         self._active_request = None
@@ -455,6 +456,7 @@ class CommunicationController(abc.ABC):
         else:
             self._timeout.clear()
             self._timeout_cnt.reset()
+            self._timeout_notified.clear()
             self._section_seq.reset()
             # New connection: new worker id and a fresh stop event, the worker of a
             # previous connection keeps its already set stop event and exits
@@ -744,7 +746,8 @@ class CommunicationController(abc.ABC):
                     # Communication restored
                     self._timeout.clear()
                     self._timeout_cnt.reset()
-                    if self._timeout.is_falling_edge():
+                    if self._timeout_notified.is_set():
+                        self._timeout_notified.clear()
                         self.send_event(self._event_cls(type_=CommunicationEvent.Type.Restore))
 
                     self._response_handle(request, response)
@@ -787,6 +790,8 @@ class CommunicationController(abc.ABC):
                         break
 
                     type_ = CommunicationEvent.Type.Timeout if is_timeout else CommunicationEvent.Type.Warning
+                    if is_timeout:
+                        self._timeout_notified.set()
                     self.send_event(self._event_cls(type_=type_, data=f'{e}'))
                     break
                 except self._catch_exception as e:

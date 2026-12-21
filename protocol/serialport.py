@@ -3,6 +3,7 @@ import abc
 import time
 import glob
 import ctypes
+import inspect
 import typing
 import logging
 import serial
@@ -40,6 +41,9 @@ class LoggingSerialPort:
     def __init__(self, serial_port: Any, log_callback: SerialPortLogCallback):
         self._serial_port = serial_port
         self._log_callback = log_callback
+        self._read_supports_timeout = (
+            'timeout' in inspect.signature(serial_port.read).parameters
+        )
 
     def __getattr__(self, name: str):
         return getattr(self._serial_port, name)
@@ -52,9 +56,12 @@ class LoggingSerialPort:
             self._log_callback(f'TX failed: {e}', logging.ERROR)
             raise
 
-    def read(self, size: int = 1) -> bytes:
+    def read(self, size: int = 1, timeout: Optional[float] = None) -> bytes:
         try:
-            data = self._serial_port.read(size)
+            if timeout is None or not self._read_supports_timeout:
+                data = self._serial_port.read(size)
+            else:
+                data = self._serial_port.read(size, timeout)
         except Exception as e:
             self._log_callback(f'RX failed: {e}', logging.ERROR)
             raise

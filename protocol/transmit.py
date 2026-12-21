@@ -262,10 +262,14 @@ class TCPSocketTransmit(Transmit):
     def rx(self, size: int, timeout: float = 0.0) -> bytes:
         timeout = timeout or self.timeout
         sock = self._socket
+        restore_timeout = None
+        timeout_changed = False
 
         try:
             if timeout:
+                restore_timeout = sock.gettimeout()
                 sock.settimeout(timeout)
+                timeout_changed = True
 
             if self._length_fmt:
                 header = sock.recv(struct.calcsize(self._length_fmt))
@@ -291,6 +295,12 @@ class TCPSocketTransmit(Transmit):
             raise TransmitWarning(err)
         except (socket.error, IndexError, struct.error, MemoryError, ConnectionError) as err:
             raise TransmitException(err)
+        finally:
+            if timeout_changed:
+                try:
+                    sock.settimeout(restore_timeout)
+                except (socket.error, OSError, ValueError):
+                    pass
 
     def flush(self, timeout: Optional[float] = None):
         sock = self._socket
