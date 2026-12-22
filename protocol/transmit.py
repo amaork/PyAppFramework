@@ -14,7 +14,10 @@ from google.protobuf.message import Message, DecodeError
 from .serialport import SerialPort
 from ..misc.debug import get_stack_info
 from ..core.threading import ThreadSafeBool
-from ..network.utility import create_socket_and_connect, set_keepalive, tcp_socket_recv_data, tcp_socket_send_data
+from ..network.utility import (
+    create_socket_and_connect, set_keepalive, tcp_socket_recv_data, tcp_socket_recv_exact, tcp_socket_send_data,
+    TCPReceiveTimeout
+)
 __all__ = ['Transmit', 'TransmitWarning', 'TransmitException',
            'UARTTransmit', 'UartTransmitCustomize', 'UartTransmitWithProtobufEndingCheck',
            'TCPClientTransmit', 'TCPServerTransmit', 'TCPSocketTransmit', 'TCPServerTransmitHandle']
@@ -213,6 +216,7 @@ class UARTTransmit(Transmit):
 
 class TCPSocketTransmit(Transmit):
     DefaultLengthFormat = '>L'
+    MAX_FRAME_LENGTH = 16 * 1024 * 1024
 
     def __init__(self, sock: socket.socket, address: Transmit.Address = ('', -1),
                  length_fmt: str = '', processing: bool = False, disconnect_callback: Optional[Callable] = None):
@@ -264,31 +268,48 @@ class TCPSocketTransmit(Transmit):
         sock = self._socket
         restore_timeout = None
         timeout_changed = False
+        deadline = None
+        header_received = False
 
         try:
             if timeout:
                 restore_timeout = sock.gettimeout()
+                deadline = time.perf_counter() + timeout
                 sock.settimeout(timeout)
                 timeout_changed = True
 
             if self._length_fmt:
-                header = sock.recv(struct.calcsize(self._length_fmt))
-                # Peer closed
-                if not header:
+                header_size = struct.calcsize(self._length_fmt)
+                try:
+                    header = tcp_socket_recv_exact(sock, header_size, deadline)
+                except BrokenPipeError:
+                    # Peer closed
                     self._close_peer_socket(sock)
-                    return header
+                    return b''
 
-                # Get message length first
+                header_received = True
+                # Get message length first, bounded by the caller limit or default max
+                max_length = size if size > 0 else self.MAX_FRAME_LENGTH
                 size = struct.unpack(self._length_fmt, header)[0]
+                if size < 0 or size > max_length:
+                    self._close_peer_socket(sock)
+                    raise TransmitException(f'Invalid frame length: {size} (max: {max_length})')
 
             # Read payload data
-            data = tcp_socket_recv_data(sock, size)
+            data = tcp_socket_recv_data(sock, size, deadline=deadline)
 
             # Peer closed
             if not self._length_fmt and not data:
                 self._close_peer_socket(sock)
 
             return data
+        except TCPReceiveTimeout as err:
+            # A timeout before any input is safe to retry. Once a frame has started,
+            # its remaining bytes cannot be distinguished from the next frame header.
+            if header_received or err.received_size:
+                self._close_peer_socket(sock)
+                raise TransmitException(err)
+            raise TransmitWarning(err)
         except socket.timeout as err:
             raise TransmitWarning(err)
         except BlockingIOError as err:

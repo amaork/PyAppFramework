@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import socket
 import struct
+import selectors
 import threading
 import time
 import typing
@@ -23,6 +24,8 @@ from ..protocol.transmit import (
     TransmitException,
     TransmitWarning,
 )
+from ..network.utility import tcp_socket_recv_data
+from ..protocol.switch import SerialPortSwitch
 
 
 class FakeRequest(CommunicationObject):
@@ -703,6 +706,30 @@ class CommunicationControllerTest(unittest.TestCase):
         self.assertEqual(types.count(CommunicationEvent.Type.Timeout), 0)
         self.assertEqual(types.count(CommunicationEvent.Type.Warning), 0)
 
+    def test_periodic_recovery_emits_restore_once(self):
+        for timeout_count in (1, 3):
+            with self.subTest(timeout_count=timeout_count):
+                transmit = FakeTransmit()
+                events = []
+                controller = FakeController(transmit, events, request_cls=FakePeriodicRequest)
+                controller.connect(('fake', 0), 0.05)
+                self.addCleanup(self._destroy, controller)
+
+                for _ in range(timeout_count):
+                    self.assertIsNone(controller.send_sync_request(b'periodic', timeout=1.0))
+
+                transmit.responses = [b'ok', b'ok']
+                self.assertEqual(controller.send_sync_request(b'periodic', timeout=1.0), b'ok')
+                self.assertEqual(controller.send_sync_request(b'periodic', timeout=1.0), b'ok')
+
+                types = [event.type for event in events]
+                self.assertEqual(types.count(CommunicationEvent.Type.Restore), 1)
+                self.assertEqual(
+                    types.count(CommunicationEvent.Type.CommunicationLost), int(timeout_count == 3)
+                )
+                self.assertFalse(controller.is_timeout())
+                self.assertEqual(controller._timeout_cnt.data, 0)
+
     def test_recovery_restores_communication(self):
         self.assertIsNone(self.controller.send_sync_request(b'request', timeout=1.0))
         self.assertTrue(self.controller.is_timeout())
@@ -754,6 +781,131 @@ class TCPCommunicationControllerTest(unittest.TestCase):
             transmit.flush_with_timeout(0.05)
         with self.assertRaises(TransmitException):
             transmit.rx(0)
+
+    def test_timeout_before_input_keeps_connection_open(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+
+        with self.assertRaises(TransmitWarning) as context:
+            transmit.rx(0, timeout=0.02)
+
+        self.assertTrue(context.exception.is_timeout())
+        self.assertTrue(transmit.connected)
+        self.assertGreaterEqual(controller_socket.fileno(), 0)
+        self.assertEqual(controller_socket.gettimeout(), 0.2)
+
+    def test_incomplete_frame_timeout_closes_connection(self):
+        frames = {
+            'partial header': b'\x04',
+            'header without payload': struct.pack('<H', 4),
+            'partial payload': struct.pack('<H', 4) + b'ab',
+        }
+        for name, frame in frames.items():
+            with self.subTest(name=name):
+                controller_socket, peer = socket.socketpair()
+                self.addCleanup(peer.close)
+                transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+                transmit.connect(('local', 0), 0.2)
+                self.addCleanup(transmit.disconnect)
+                peer.sendall(frame)
+
+                with self.assertRaises(TransmitException):
+                    transmit.rx(0, timeout=0.02)
+
+                self.assertFalse(transmit.connected)
+                self.assertEqual(controller_socket.fileno(), -1)
+
+    def test_invalid_frame_length_closes_connection(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        peer.sendall(struct.pack('<H', 5) + b'abcde' + struct.pack('<H', 2) + b'ok')
+
+        with self.assertRaises(TransmitException):
+            transmit.rx(4)
+
+        self.assertFalse(transmit.connected)
+        self.assertEqual(controller_socket.fileno(), -1)
+
+    def test_switch_removes_client_after_fatal_receive(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        transmit.MAX_FRAME_LENGTH = 4
+        self.addCleanup(transmit.disconnect)
+
+        switch = SerialPortSwitch.__new__(SerialPortSwitch)
+        switch._selector = selectors.DefaultSelector()
+        switch._client_list = [transmit]
+        switch._selector.register(controller_socket, selectors.EVENT_READ, data=0)
+        self.addCleanup(switch._selector.close)
+        peer.sendall(struct.pack('<H', 5))
+
+        switch.relay(transmit, 0)
+
+        self.assertEqual(switch._client_list, [])
+        self.assertFalse(switch._selector.get_map())
+        self.assertEqual(controller_socket.fileno(), -1)
+
+    def test_switch_keeps_client_after_zero_length_frame(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+
+        switch = SerialPortSwitch.__new__(SerialPortSwitch)
+        switch._selector = selectors.DefaultSelector()
+        switch._client_list = [transmit]
+        switch._selector.register(controller_socket, selectors.EVENT_READ, data=0)
+        self.addCleanup(switch._selector.close)
+        peer.sendall(struct.pack('<H', 0))
+
+        switch.relay(transmit, 0)
+
+        self.assertEqual(switch._client_list, [transmit])
+        self.assertTrue(switch._selector.get_map())
+        self.assertTrue(transmit.connected)
+
+    def test_fragmented_frame_within_deadline(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        frame = struct.pack('<H', 4) + b'data'
+
+        def send_fragments():
+            peer.sendall(frame[:1])
+            time.sleep(0.01)
+            peer.sendall(frame[1:3])
+            time.sleep(0.01)
+            peer.sendall(frame[3:])
+
+        sender = threading.Thread(target=send_fragments)
+        sender.start()
+        self.addCleanup(sender.join)
+
+        self.assertEqual(transmit.rx(0, timeout=0.2), b'data')
+        self.assertTrue(transmit.connected)
+
+    def test_utility_header_read_honors_deadline(self):
+        receiver, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(receiver.close)
+        receiver.settimeout(1.0)
+
+        start = time.perf_counter()
+        with self.assertRaises(socket.timeout):
+            tcp_socket_recv_data(receiver, 0, '<H', deadline=start + 0.02)
+
+        self.assertLess(time.perf_counter() - start, 0.2)
 
     def test_socket_pair_roundtrip(self):
         controller_socket, peer = socket.socketpair()

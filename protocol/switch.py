@@ -87,9 +87,28 @@ class SerialPortSwitch:
         return True
 
     def handle(self, transmit: TCPSocketTransmit):
-        self._client_list.append(transmit)
-        port = struct.unpack('>L', transmit.rx(0))[0]
+        try:
+            port = struct.unpack('>L', transmit.rx(0))[0]
+        except (TransmitWarning, TransmitException, struct.error) as e:
+            print(f'Client initialization failed: {e}')
+            transmit.disconnect()
+            return
+
         self._selector.register(transmit.raw_socket, selectors.EVENT_READ, data=port)
+        self._client_list.append(transmit)
+
+    def _remove_client(self, client: TCPSocketTransmit, fd: int):
+        try:
+            # Use the descriptor captured before rx(): fatal receive errors close the socket
+            self._selector.unregister(fd)
+        except (KeyError, ValueError, OSError):
+            pass
+
+        try:
+            self._client_list.remove(client)
+        except ValueError:
+            pass
+        client.disconnect()
 
     def get_port_name(self, port: int) -> str:
         return self._serial_list[port].raw_port.port
@@ -107,24 +126,32 @@ class SerialPortSwitch:
                     process(src_port, dest_port, ser, payload)
 
     def relay(self, client: TCPSocketTransmit, port: int):
+        fd = client.raw_socket.fileno()
         try:
             payload = client.rx(0)
         except TransmitWarning:
             return
         except (BrokenPipeError, ConnectionResetError, TransmitException) as e:
-            print(client.raw_socket.getsockname(), f'{e}')
-            payload = b''
+            print(client.address, f'{e}')
+            self._remove_client(client, fd)
+            return
 
-        if payload:
-            # Source changed, write cached to log
-            if self._previous_port != port and self._cached_msg:
-                self.task_write_log()
+        if not payload:
+            # Empty serial reads are valid zero-length frames; only a peer close
+            # clears the transport's connected flag and requires client cleanup.
+            if not client.connected:
+                self._remove_client(client, fd)
+            return
 
-            self._previous_port = port
-            self._cached_msg += payload
-            # Match rule and process relay data
-            self.rule_process(port, payload, lambda _s, d_, ser, data: ser.write(data))
-            self._tasklet.add_task(Task(func=self.task_write_log, timeout=self._msg_interval))
+        # Source changed, write cached to log
+        if self._previous_port != port and self._cached_msg:
+            self.task_write_log()
+
+        self._previous_port = port
+        self._cached_msg += payload
+        # Match rule and process relay data
+        self.rule_process(port, payload, lambda _s, d_, ser, data: ser.write(data))
+        self._tasklet.add_task(Task(func=self.task_write_log, timeout=self._msg_interval))
 
     def thread_switch(self):
         while not self._exit:
@@ -133,7 +160,7 @@ class SerialPortSwitch:
                 continue
 
             for key, mask in self._selector.select():
-                for client in self._client_list:
+                for client in list(self._client_list):
                     if client.raw_socket == key.fileobj:
                         self.relay(client, key.data)
 

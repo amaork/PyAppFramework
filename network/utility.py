@@ -22,8 +22,16 @@ __all__ = ['get_system_nic', 'get_address_source_network', 'get_default_network'
            'set_keepalive', 'enable_broadcast', 'set_linger_option',
            'enable_multicast', 'join_multicast', 'leave_multicast',
            'create_socket_and_connect', 'wait_device_reboot',
-           'tcp_socket_send_data', 'tcp_socket_recv_data', 'tcp_t_section',
-           'SocketSingleInstanceLock', 'NicInfo']
+           'tcp_socket_send_data', 'tcp_socket_recv_data', 'tcp_socket_recv_exact', 'tcp_t_section',
+           'SocketSingleInstanceLock', 'NicInfo', 'TCPReceiveTimeout']
+
+
+class TCPReceiveTimeout(socket.timeout):
+    """Socket timeout that records how many bytes were consumed before it occurred"""
+
+    def __init__(self, received_size: int):
+        super().__init__('timed out')
+        self.received_size = received_size
 
 
 class NicInfo(DynamicObject):
@@ -299,29 +307,28 @@ def tcp_socket_send_data(tcp_socket: socket.socket, data: bytes, header: str = '
     return send_length
 
 
-def tcp_socket_recv_data(tcp_socket: socket.socket, length: int, header: str = '') -> bytes:
-    """Receive #length specified bytes data until to timeout or peer closed (raise BrokenPipeError)
+def tcp_socket_recv_exact(tcp_socket: socket.socket, length: int,
+                          deadline: Optional[float] = None) -> bytes:
+    """Receive exactly #length bytes, raise socket.timeout on timeout or BrokenPipeError on peer closed
 
     :param tcp_socket: tcp socket to receive data
     :param length: expect receive data length
-    :param header: receive data with length header
+    :param deadline: optional time.perf_counter() deadline shared by all recv calls
     :return: receive data
     """
     recv_data = bytes()
 
-    # Specified header fmt or length is zero means read length from header
-    if header:
-        try:
-            length = struct.unpack(header, tcp_socket.recv(struct.calcsize(header)))[0]
-        except (struct.error, IndexError) as e:
-            print(f'tcp_socket_recv_data: {e}(header: {header}, len: {length})')
-            return bytes()
-
     while len(recv_data) < length:
+        if deadline is not None:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                raise TCPReceiveTimeout(len(recv_data))
+            tcp_socket.settimeout(remaining)
+
         try:
             data = tcp_socket.recv(length - len(recv_data))
-        except socket.timeout:
-            return recv_data
+        except socket.timeout as err:
+            raise TCPReceiveTimeout(len(recv_data)) from err
         except (MemoryError, OverflowError):
             return recv_data
 
@@ -331,6 +338,28 @@ def tcp_socket_recv_data(tcp_socket: socket.socket, length: int, header: str = '
         recv_data += data
 
     return recv_data
+
+
+def tcp_socket_recv_data(tcp_socket: socket.socket, length: int, header: str = '',
+                         deadline: Optional[float] = None) -> bytes:
+    """Receive #length specified bytes data, raise socket.timeout on timeout or BrokenPipeError on peer closed
+
+    :param tcp_socket: tcp socket to receive data
+    :param length: expect receive data length
+    :param header: receive data with length header
+    :param deadline: optional time.perf_counter() deadline shared by all recv calls
+    :return: receive data
+    """
+    # Specified header fmt or length is zero means read length from header
+    if header:
+        try:
+            header_data = tcp_socket_recv_exact(tcp_socket, struct.calcsize(header), deadline)
+            length = struct.unpack(header, header_data)[0]
+        except (struct.error, IndexError) as e:
+            print(f'tcp_socket_recv_data: {e}(header: {header}, len: {length})')
+            return bytes()
+
+    return tcp_socket_recv_exact(tcp_socket, length, deadline)
 
 
 def create_socket_and_connect(address: str, port: int, timeout: Union[float, None] = None,
