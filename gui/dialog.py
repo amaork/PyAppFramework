@@ -1230,6 +1230,9 @@ class TextDisplayDialog(BasicDialog):
                  advice_size: QSize = QSize(500, 300), parent: typing.Optional[QWidget] = None):
         self.adv_size = advice_size
         super(TextDisplayDialog, self).__init__(parent)
+        # sizeHint() alone is not reliable: on some platforms/timings the dialog is
+        # sized from the layout's totalSizeHint (much smaller), enforce a floor
+        self.setMinimumSize(self.adv_size)
         self.ui_content.setHtml(content)
         self.ui_content.zoomIn(zoom_in)
         self.setWindowTitle(title)
