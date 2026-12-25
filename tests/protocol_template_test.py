@@ -24,7 +24,7 @@ from ..protocol.transmit import (
     TransmitException,
     TransmitWarning,
 )
-from ..network.utility import tcp_socket_recv_data
+from ..network.utility import TCPReceiveTimeout, tcp_socket_recv_data, tcp_socket_recv_exact
 from ..protocol.switch import SerialPortSwitch
 
 
@@ -906,6 +906,53 @@ class TCPCommunicationControllerTest(unittest.TestCase):
             tcp_socket_recv_data(receiver, 0, '<H', deadline=start + 0.02)
 
         self.assertLess(time.perf_counter() - start, 0.2)
+
+    def test_buffered_frame_not_dropped_when_deadline_expires_after_header(self):
+        # Full frame is already in the receive buffer, but reading the header pushed
+        # past the deadline: payload must still be drained non-blocking
+        receiver, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(receiver.close)
+        transmit = TCPSocketTransmit(receiver, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        peer.sendall(struct.pack('<H', 4) + b'data')
+
+        class SlowHeaderSocket(object):
+            def __init__(self, sock):
+                self._sock = sock
+                self._calls = 0
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def settimeout(self, value):
+                self._sock.settimeout(value)
+
+            def recv(self, size):
+                self._calls += 1
+                data = self._sock.recv(size)
+                if self._calls == 1:
+                    time.sleep(0.03)
+                return data
+
+        transmit._socket = SlowHeaderSocket(receiver)
+        self.assertEqual(transmit.rx(0, timeout=0.02), b'data')
+        self.assertTrue(transmit.connected)
+
+    def test_expired_deadline_without_buffered_data_raises_timeout_without_blocking(self):
+        receiver, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(receiver.close)
+        receiver.settimeout(1.0)
+
+        start = time.perf_counter()
+        with self.assertRaises(TCPReceiveTimeout) as ctx:
+            tcp_socket_recv_exact(receiver, 4, deadline=start - 0.01)
+
+        self.assertEqual(ctx.exception.received_size, 0)
+        self.assertLess(time.perf_counter() - start, 0.2)
+        self.assertEqual(receiver.gettimeout(), 1.0)
 
     def test_socket_pair_roundtrip(self):
         controller_socket, peer = socket.socketpair()

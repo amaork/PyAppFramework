@@ -317,25 +317,40 @@ def tcp_socket_recv_exact(tcp_socket: socket.socket, length: int,
     :return: receive data
     """
     recv_data = bytes()
+    restore_timeout = None
+    timeout_changed = False
 
-    while len(recv_data) < length:
-        if deadline is not None:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0.0:
-                raise TCPReceiveTimeout(len(recv_data))
-            tcp_socket.settimeout(remaining)
+    try:
+        while len(recv_data) < length:
+            if deadline is not None:
+                if not timeout_changed:
+                    restore_timeout = tcp_socket.gettimeout()
+                    timeout_changed = True
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    # Data (e.g. payload right behind its header) may already be in the kernel
+                    # receive buffer: drain what is available non-blocking before giving up
+                    tcp_socket.settimeout(0.0)
+                else:
+                    tcp_socket.settimeout(remaining)
 
-        try:
-            data = tcp_socket.recv(length - len(recv_data))
-        except socket.timeout as err:
-            raise TCPReceiveTimeout(len(recv_data)) from err
-        except (MemoryError, OverflowError):
-            return recv_data
+            try:
+                data = tcp_socket.recv(length - len(recv_data))
+            except (socket.timeout, BlockingIOError) as err:
+                raise TCPReceiveTimeout(len(recv_data)) from err
+            except (MemoryError, OverflowError):
+                return recv_data
 
-        if not data:
-            raise BrokenPipeError('peer closed')
+            if not data:
+                raise BrokenPipeError('peer closed')
 
-        recv_data += data
+            recv_data += data
+    finally:
+        if timeout_changed:
+            try:
+                tcp_socket.settimeout(restore_timeout)
+            except (socket.error, OSError, ValueError):
+                pass
 
     return recv_data
 
