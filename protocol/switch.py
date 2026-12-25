@@ -67,7 +67,7 @@ class SerialPortSwitch:
 
     def start(self, port: int = Port) -> bool:
         settings = SerialPortSwitchSettings.get()
-        self._server.start(('127.0.0.1', port))
+        self._server.start(('127.0.0.1', port), timeout=5)
         self._msg_interval = settings.msg_interval
         Thread(target=self.thread_switch, daemon=True).start()
         self._log.logging(UiLogMessage.genDefaultDebugMessage(f'{settings.dict}'))

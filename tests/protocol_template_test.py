@@ -823,14 +823,26 @@ class TCPCommunicationControllerTest(unittest.TestCase):
         self.addCleanup(peer.close)
         transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
         transmit.connect(('local', 0), 0.2)
+        transmit.MAX_FRAME_LENGTH = 4
         self.addCleanup(transmit.disconnect)
         peer.sendall(struct.pack('<H', 5) + b'abcde' + struct.pack('<H', 2) + b'ok')
 
         with self.assertRaises(TransmitException):
-            transmit.rx(4)
+            transmit.rx(0)
 
         self.assertFalse(transmit.connected)
         self.assertEqual(controller_socket.fileno(), -1)
+
+    def test_caller_size_does_not_limit_framed_length(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='<H')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        peer.sendall(struct.pack('<H', 5) + b'abcde')
+
+        self.assertEqual(transmit.rx(4), b'abcde')
+        self.assertTrue(transmit.connected)
 
     def test_switch_removes_client_after_fatal_receive(self):
         controller_socket, peer = socket.socketpair()
@@ -953,6 +965,71 @@ class TCPCommunicationControllerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.received_size, 0)
         self.assertLess(time.perf_counter() - start, 0.2)
         self.assertEqual(receiver.gettimeout(), 1.0)
+
+    def test_raw_stream_partial_timeout_returns_received_data(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        peer.sendall(b'abc')
+
+        self.assertEqual(transmit.rx(10, timeout=0.05), b'abc')
+        self.assertTrue(transmit.connected)
+
+        peer.sendall(b'defghij')
+        self.assertEqual(transmit.rx(7, timeout=0.2), b'defghij')
+        self.assertTrue(transmit.connected)
+
+    def test_raw_stream_timeout_keeps_connection_open(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+
+        with self.assertRaises(TransmitWarning) as context:
+            transmit.rx(10, timeout=0.05)
+
+        self.assertTrue(context.exception.is_timeout())
+        self.assertTrue(transmit.connected)
+        self.assertGreaterEqual(controller_socket.fileno(), 0)
+        self.assertEqual(controller_socket.gettimeout(), 0.2)
+
+        peer.sendall(b'ok')
+        self.assertEqual(transmit.rx(2, timeout=0.2), b'ok')
+
+    def test_raw_stream_peer_close_closes_transport(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='')
+        transmit.connect(('local', 0), 0.2)
+        self.addCleanup(transmit.disconnect)
+        peer.close()
+
+        with self.assertRaises(TransmitException):
+            transmit.rx(10, timeout=0.2)
+
+        self.assertFalse(transmit.connected)
+        self.assertEqual(controller_socket.fileno(), -1)
+
+    def test_switch_handle_times_out_silent_client(self):
+        controller_socket, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        transmit = TCPSocketTransmit(controller_socket, ('local', 0), length_fmt='>L')
+        transmit.connect(('local', 0), 0.05)
+        self.addCleanup(transmit.disconnect)
+
+        switch = SerialPortSwitch.__new__(SerialPortSwitch)
+        switch._selector = selectors.DefaultSelector()
+        switch._client_list = []
+        self.addCleanup(switch._selector.close)
+
+        switch.handle(transmit)
+
+        self.assertFalse(transmit.connected)
+        self.assertEqual(controller_socket.fileno(), -1)
+        self.assertEqual(switch._client_list, [])
 
     def test_socket_pair_roundtrip(self):
         controller_socket, peer = socket.socketpair()

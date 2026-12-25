@@ -8,7 +8,7 @@ import urllib.parse
 from ..protocol.upgrade import *
 from ..misc.env import RunEnvironment
 from ..core.threading import ThreadConditionWrap
-from ..protocol.transmit import TransmitException
+from ..protocol.transmit import TransmitException, TransmitWarning
 from ..gui.mailbox import UiMailBox, CallbackFuncMail
 from ..network.gogs_request import GogsRequestException
 from .callback import QtGuiCallback, EmbeddedSoftwareUpdateEvent
@@ -197,7 +197,7 @@ class EmbeddedSoftwareUpdateRoutine(Routine):
         try:
             transfer = SerialTransferProtocol(tx, rx)
             transfer.send(header, data, callback=lambda x: self.update(EmbeddedSoftwareUpdateEvent.process(x)))
-        except (SerialTransferError, TransmitException) as e:
+        except (SerialTransferError, TransmitException, TransmitWarning) as e:
             self._error(f'{e}')
         else:
             if not wait_reboot:
@@ -209,7 +209,7 @@ class EmbeddedSoftwareUpdateRoutine(Routine):
                 state = transfer.wait(lambda *x: self.update(EmbeddedSoftwareUpdateEvent.post_process(*x)), 300.0)
                 if state is None:
                     self.update(EmbeddedSoftwareUpdateEvent.update_fail('Wait device update result timeout'))
-            except (SerialTransferError, TransmitException) as e:
+            except (SerialTransferError, TransmitException, TransmitWarning) as e:
                 # State polling broke (e.g. the device reboot dropped the 2442
                 # connection), report through the terminal event path instead
                 # of letting the exception escape the thread silently

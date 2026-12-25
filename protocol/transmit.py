@@ -288,12 +288,11 @@ class TCPSocketTransmit(Transmit):
                     return b''
 
                 header_received = True
-                # Get message length first, bounded by the caller limit or default max
-                max_length = size if size > 0 else self.MAX_FRAME_LENGTH
+                # Get message length first, bounded by the default max frame length
                 size = struct.unpack(self._length_fmt, header)[0]
-                if size < 0 or size > max_length:
+                if size < 0 or size > self.MAX_FRAME_LENGTH:
                     self._close_peer_socket(sock)
-                    raise TransmitException(f'Invalid frame length: {size} (max: {max_length})')
+                    raise TransmitException(f'Invalid frame length: {size} (max: {self.MAX_FRAME_LENGTH})')
 
             # Read payload data
             data = tcp_socket_recv_data(sock, size, deadline=deadline)
@@ -304,16 +303,23 @@ class TCPSocketTransmit(Transmit):
 
             return data
         except TCPReceiveTimeout as err:
-            # A timeout before any input is safe to retry. Once a frame has started,
-            # its remaining bytes cannot be distinguished from the next frame header.
-            if header_received or err.received_size:
+            # A framed timeout after partial header or incomplete payload cannot be
+            # resynchronized: close the connection instead of leaving stray bytes.
+            if self._length_fmt and (header_received or err.received_size):
                 self._close_peer_socket(sock)
                 raise TransmitException(err)
+            # Raw stream: already-consumed bytes must reach the caller to keep order
+            if err.received_size:
+                return err.data
+            # A timeout before any input is safe to retry on the same connection
             raise TransmitWarning(err)
         except socket.timeout as err:
             raise TransmitWarning(err)
         except BlockingIOError as err:
             raise TransmitWarning(err)
+        except (BrokenPipeError, ConnectionResetError) as err:
+            self._close_peer_socket(sock)
+            raise TransmitException(err)
         except (socket.error, IndexError, struct.error, MemoryError, ConnectionError) as err:
             raise TransmitException(err)
         finally:

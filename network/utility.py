@@ -27,11 +27,12 @@ __all__ = ['get_system_nic', 'get_address_source_network', 'get_default_network'
 
 
 class TCPReceiveTimeout(socket.timeout):
-    """Socket timeout that records how many bytes were consumed before it occurred"""
+    """Socket timeout that records data consumed before it occurred"""
 
-    def __init__(self, received_size: int):
+    def __init__(self, received_size: int, data: bytes = b''):
         super().__init__('timed out')
         self.received_size = received_size
+        self.data = data
 
 
 class NicInfo(DynamicObject):
@@ -337,7 +338,7 @@ def tcp_socket_recv_exact(tcp_socket: socket.socket, length: int,
             try:
                 data = tcp_socket.recv(length - len(recv_data))
             except (socket.timeout, BlockingIOError) as err:
-                raise TCPReceiveTimeout(len(recv_data)) from err
+                raise TCPReceiveTimeout(len(recv_data), recv_data) from err
             except (MemoryError, OverflowError):
                 return recv_data
 
